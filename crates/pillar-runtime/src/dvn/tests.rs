@@ -450,13 +450,16 @@ fn trims_the_whitespace_a_mounted_secret_or_file_leaves_on_gate_settings() {
         vars.insert(name.into(), padded.into());
     }
     let config = DvnGateConfig::from_env(&vars).unwrap();
-    assert_eq!(config.token, "secret");
+    assert_eq!(config.token.as_str(), "secret");
     assert_eq!(config.workload_id, "test-workload");
     assert_eq!(config.instance_id, "test-instance");
     assert_eq!(config.ca_file.as_deref(), Some("/etc/pillar/ca.pem"));
     // A newline left in the token is the reason this matters: it is not a valid header value,
     // so every Gate request would fail to build.
-    assert!(reqwest::header::HeaderValue::from_str(&format!("Bearer {}", config.token)).is_ok());
+    assert!(
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {}", config.token.as_str()))
+            .is_ok()
+    );
     assert!(reqwest::header::HeaderValue::from_str("Bearer secret\n").is_err());
 }
 

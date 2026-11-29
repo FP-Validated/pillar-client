@@ -391,3 +391,44 @@ async fn a_gate_answer_over_the_size_limit_or_a_redirect_is_refused() {
         "nothing was applied"
     );
 }
+
+/// A request pins the provider generation it started on. The acknowledgement covers what the
+/// process serves, so once the serving generation is acknowledged a request that began before
+/// the publish must not be refused for being older.
+#[tokio::test]
+async fn a_request_pinned_to_an_older_generation_is_ready_once_the_serving_one_is_acknowledged() {
+    let (_fixture, config, providers, _server) =
+        serve(envelope(&snapshot(Environment::Mainnet, 1))).await;
+    let gate = DvnGateClient::connect(config, providers.clone(), None)
+        .await
+        .unwrap();
+    let (pinned, is_pinned) = tokio::sync::oneshot::channel::<()>();
+    let (proceed, may_proceed) = tokio::sync::oneshot::channel::<()>();
+    let in_flight = {
+        let (gate, providers) = (gate.clone(), providers.clone());
+        tokio::spawn(async move {
+            providers
+                .pin_for_request(async {
+                    pinned.send(()).unwrap();
+                    may_proceed.await.unwrap();
+                    gate.ready().await
+                })
+                .await
+        })
+    };
+    is_pinned.await.unwrap();
+
+    providers.publish(providers.candidate(IndexMap::new()));
+    assert!(
+        !gate.ready().await,
+        "the new roster is not acknowledged yet"
+    );
+    gate.refresh().await.unwrap();
+    assert!(gate.ready().await);
+
+    proceed.send(()).unwrap();
+    assert!(
+        in_flight.await.unwrap(),
+        "a request that pinned generation 0 is ready once generation 1 is acknowledged"
+    );
+}

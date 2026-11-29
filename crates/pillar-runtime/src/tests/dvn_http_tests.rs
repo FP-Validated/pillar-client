@@ -104,11 +104,38 @@ async fn gate_with(
     reply: Reply,
     asset_bindings: Vec<pillar_core::dvn::AssetBinding>,
 ) -> (Arc<DvnGateClient>, GateFixture, GateServer) {
+    let (state, server, vars) = serve_gate(reply, asset_bindings).await;
     let chains = vec![
         "ethereum".to_string(),
         "bsc".to_string(),
         "solana".to_string(),
     ];
+    let providers = ProviderSnapshotHandle::new(IndexMap::new(), chains);
+    let client = DvnGateClient::connect(
+        DvnGateConfig::from_env(&vars).unwrap(),
+        providers,
+        Some(state.metrics.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(client.ready().await);
+    {
+        let registrations = state.registrations.lock().unwrap();
+        assert_eq!(registrations.len(), 2);
+        assert_eq!(registrations[0]["registryRevision"], 0);
+        assert_eq!(registrations[0]["registryDigest"], "");
+        assert_eq!(registrations[1]["registryRevision"], 1);
+        assert_eq!(registrations[1]["registryDigest"], state.registry.sha256);
+    }
+    (client, state, server)
+}
+
+/// A Gate serving the registry and answering authorizations as `reply` says, and the settings
+/// that point a client at it.
+async fn serve_gate(
+    reply: Reply,
+    asset_bindings: Vec<pillar_core::dvn::AssetBinding>,
+) -> (GateFixture, GateServer, HashMap<String, String>) {
     let snapshot = RegistrySnapshot {
         schema_version: REGISTRY_SCHEMA.into(),
         environment: Environment::Mainnet,
@@ -161,24 +188,7 @@ async fn gate_with(
         ("PILLAR_DVN_WORKLOAD_ID".into(), "http-test-workload".into()),
         ("PILLAR_DVN_INSTANCE_ID".into(), "http-test-instance".into()),
     ]);
-    let providers = ProviderSnapshotHandle::new(IndexMap::new(), chains);
-    let client = DvnGateClient::connect(
-        DvnGateConfig::from_env(&vars).unwrap(),
-        providers,
-        Some(state.metrics.clone()),
-    )
-    .await
-    .unwrap();
-    assert!(client.ready().await);
-    {
-        let registrations = state.registrations.lock().unwrap();
-        assert_eq!(registrations.len(), 2);
-        assert_eq!(registrations[0]["registryRevision"], 0);
-        assert_eq!(registrations[0]["registryDigest"], "");
-        assert_eq!(registrations[1]["registryRevision"], 1);
-        assert_eq!(registrations[1]["registryDigest"], state.registry.sha256);
-    }
-    (client, state, server)
+    (state, server, vars)
 }
 
 struct PacketResolver(LzSentEvent);
@@ -985,4 +995,241 @@ async fn dvn_refusals_name_their_stage_in_the_body_and_are_counted_by_outcome() 
         metrics.contains("pillar_dvn_authorizations_total{outcome=\"allow\"} 1\n"),
         "{metrics}"
     );
+}
+
+#[derive(Clone)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The Gate's own audit trail is keyed by the decision id, so a signature can only be tied to
+/// the decision that allowed it if this process logs the id of the permit it acted on.
+#[tokio::test]
+async fn a_permitted_signing_logs_the_gate_decision_id() {
+    let (gate, _state, _server) = gate(Reply::Allow).await;
+    let event = packet("ethereum", false);
+    let router = http_app(
+        gate,
+        event.clone(),
+        Arc::new(CountSigner(Arc::new(AtomicUsize::new(0)))),
+    );
+    // Register the callsite before scoping a subscriber, so a racing first registration on
+    // another test thread cannot cache it as disabled for this one.
+    post_sign(router.clone(), &event, false, false).await;
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let writer = LogBuffer(logs.clone());
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let (status, _) = post_sign(router, &event, false, false).await;
+    assert_eq!(status, StatusCode::OK);
+    let output = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(output.contains("DVN signing permit verified"), "{output}");
+    assert!(output.contains("http-test-decision"), "{output}");
+}
+
+const ASSEMBLY_PROVIDERS: &str = r#"{"ethereum":{"uris":["https://eth-rpc.example"],"quorum":1},"bsc":{"uris":["https://bsc-rpc.example"],"quorum":1}}"#;
+
+fn assembly_vars(gate_vars: HashMap<String, String>) -> HashMap<String, String> {
+    let mut vars = HashMap::from([
+        (
+            pillar_config::PILLAR_API_AUTH_TOKENS.to_string(),
+            "test-token-0123456789abcdef0123456789".to_string(),
+        ),
+        (SERVER_PORT.to_string(), "3000".to_string()),
+        (LZ_PROVIDER_CONFIG_TYPE.to_string(), "LOCAL".to_string()),
+        (
+            pillar_config::LZ_AVAILABLE_CHAIN_NAMES.to_string(),
+            "ethereum,bsc".to_string(),
+        ),
+        (
+            LZ_PROVIDER_CONFIG.to_string(),
+            providers_json(ASSEMBLY_PROVIDERS),
+        ),
+        (
+            LZ_QUORUM_STRATEGY_CONFIG.to_string(),
+            strategy_json(ASSEMBLY_PROVIDERS),
+        ),
+        (SIGNER_TYPE.to_string(), "LOCAL_MNEMONIC".to_string()),
+        (
+            pillar_config::LZ_WALLETS.to_string(),
+            config_wallet_json("wallet-a", "EVM", "secret-a"),
+        ),
+        (
+            pillar_config::LZ_WALLET_MNEMONIC_MAPPING.to_string(),
+            r#"{"wallet-a-EVM":{"mnemonic":"test test test test test test test test test test test junk","path":"m/44'/60'/0'/0/0"}}"#
+                .to_string(),
+        ),
+    ]);
+    vars.extend(gate_vars);
+    vars
+}
+
+fn assembly_providers() -> ProviderSnapshotHandle {
+    ProviderSnapshotHandle::new(
+        pillar_config::test_support::provider_configs_from_uris_json(ASSEMBLY_PROVIDERS),
+        vec!["ethereum".to_string(), "bsc".to_string()],
+    )
+}
+
+/// The production assembly: no test policy, so the Gate is the only way to a permit.
+async fn assemble(
+    vars: HashMap<String, String>,
+    providers: ProviderSnapshotHandle,
+    metrics: Arc<tokio::sync::Mutex<pillar_metrics::PillarMetrics>>,
+    resolver: Arc<dyn SentEventResolver>,
+) -> Result<RuntimeServerApp<RecordingTransport>, String> {
+    RuntimeServerApp::from_env_map_with_core_dependencies(
+        vars,
+        RecordingTransport {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            responses: Arc::new(Mutex::new(vec![
+                Ok(json!({"result": "0x1"})),
+                Ok(json!({"result": "0x38"})),
+            ])),
+        },
+        || 777,
+        crate::layerzero_runtime::CantonLedgerAuth::default(),
+        RuntimeCoreAppDependencies {
+            hash_call_data_builders: HashMap::from([(
+                "V302".to_string(),
+                Arc::new(FixedBuilder) as Arc<dyn HashCallDataBuilder>,
+            )]),
+            sent_event_resolver: resolver,
+            validator: Arc::new(NoopValidator),
+            legacy_chain_name_resolver: Arc::new(FixedChainResolver),
+        },
+        HashMap::from([
+            ("ethereum".to_string(), "EVM".to_string()),
+            ("bsc".to_string(), "EVM".to_string()),
+        ]),
+        RuntimeMode::Production,
+        Arc::new(crate::provider_health::ProviderRankTracker::new()),
+        None,
+        providers,
+        metrics,
+    )
+    .await
+}
+
+/// Every other server test builds the app with the test policy, so none of them runs the
+/// assembly a deployment runs: connecting to the Gate before serving, signing only on its
+/// permits, and keeping it acknowledged while the process lives.
+#[tokio::test]
+async fn the_production_assembly_signs_only_on_gate_permits_and_keeps_acknowledging_the_roster() {
+    let (state, _server, gate_vars) = serve_gate(Reply::Allow, vec![]).await;
+    let event = packet("ethereum", false);
+    let metrics = Arc::new(tokio::sync::Mutex::new(pillar_metrics::PillarMetrics::new()));
+    let providers = assembly_providers();
+    let app = assemble(
+        assembly_vars(gate_vars),
+        providers.clone(),
+        metrics.clone(),
+        Arc::new(PacketResolver(event.clone())),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        state.registrations.lock().unwrap().len(),
+        2,
+        "registered, then acknowledged the registry, before the app existed"
+    );
+    let sign =
+        || app.sign_request_v2(serde_json::from_value(request(&event, false, false).1).unwrap());
+
+    let response = sign().await.unwrap();
+    assert_eq!(
+        response.signatures[0].address,
+        "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+    );
+    assert_eq!(state.subjects.lock().unwrap().len(), 1, "the Gate decided");
+
+    *state.reply.lock().unwrap() = Reply::Deny;
+    assert!(sign().await.is_err(), "a denial is not signed");
+    assert_eq!(state.subjects.lock().unwrap().len(), 2);
+    let rendered = metrics.lock().await.render_prometheus("mainnet", "test");
+    for (outcome, count) in [("allow", 1), ("deny", 1)] {
+        assert!(
+            rendered.contains(&format!(
+                "pillar_dvn_authorizations_total{{outcome=\"{outcome}\"}} {count}\n"
+            )),
+            "{rendered}"
+        );
+    }
+    for task in ["dvn_registry_refresh", "dvn_registry_ack"] {
+        assert!(
+            rendered.contains(&format!(
+                "pillar_background_task_heartbeat_age_seconds{{task=\"{task}\"}} "
+            )),
+            "{task}: {rendered}"
+        );
+    }
+
+    // A published roster is acknowledged by the loop the assembly started, not by the test.
+    providers.publish(providers.candidate(IndexMap::new()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while state.registrations.lock().unwrap().len() < 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the new roster was never acknowledged"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        state.registrations.lock().unwrap().last().unwrap()["chains"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn the_production_assembly_does_not_start_without_a_complete_and_reachable_gate() {
+    let (_state, _server, gate_vars) = serve_gate(Reply::Allow, vec![]).await;
+    let event = packet("ethereum", false);
+    let start = |vars| {
+        assemble(
+            vars,
+            assembly_providers(),
+            Arc::new(tokio::sync::Mutex::new(pillar_metrics::PillarMetrics::new())),
+            Arc::new(PacketResolver(event.clone())),
+        )
+    };
+    for name in [
+        "PILLAR_DVN_GATE_URL",
+        "PILLAR_DVN_GATE_TOKEN",
+        "PILLAR_DVN_GATE_KEY_ID",
+        "PILLAR_DVN_GATE_PUBLIC_KEY",
+        "PILLAR_DVN_WORKLOAD_ID",
+        "PILLAR_DVN_INSTANCE_ID",
+    ] {
+        let mut vars = assembly_vars(gate_vars.clone());
+        vars.remove(name);
+        let error = start(vars)
+            .await
+            .err()
+            .expect("no Gate setting is optional");
+        assert!(error.contains(name), "{name}: {error}");
+    }
+
+    // A configured Gate that cannot be reached is no better than none.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", closed.local_addr().unwrap());
+    drop(closed);
+    let mut vars = assembly_vars(gate_vars);
+    vars.insert("PILLAR_DVN_GATE_URL".into(), url);
+    let error = start(vars).await.err().expect("an unreachable Gate");
+    assert!(
+        error.contains("DVN instance registration unavailable (connect)"),
+        "{error}"
+    );
+    assert!(!error.contains("test-only"), "{error}");
 }

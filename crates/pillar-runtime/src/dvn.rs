@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, RwLock};
+use zeroize::Zeroizing;
 
 /// How often the registry is re-read and re-acknowledged while the process runs.
 const REFRESH_PERIOD: Duration = Duration::from_secs(10);
@@ -28,7 +29,9 @@ const READY_WINDOW: Duration = Duration::from_secs(25);
 pub(crate) struct DvnGateConfig {
     url: url::Url,
     ca_file: Option<String>,
-    token: String,
+    /// Wiped on drop, like the other bearer credentials. The environment map it came from and
+    /// the header copy `reqwest` makes per request are outside this type.
+    token: Zeroizing<String>,
     verifier: EnvelopeVerifier,
     environment: Environment,
     workload_id: String,
@@ -77,7 +80,7 @@ impl DvnGateConfig {
         Ok(Self {
             url,
             ca_file: ca_file.map(str::to_string),
-            token: required("PILLAR_DVN_GATE_TOKEN")?,
+            token: Zeroizing::new(required("PILLAR_DVN_GATE_TOKEN")?),
             verifier,
             environment,
             workload_id: required("PILLAR_DVN_WORKLOAD_ID")?,
@@ -193,7 +196,7 @@ impl DvnGateClient {
     }
 
     fn roster(&self) -> Result<(Vec<InstanceChain>, u64), AppCoreError> {
-        let snapshot = self.providers.load();
+        let snapshot = self.providers.serving();
         let bindings = runtime_bindings(self.config.environment, snapshot.available_chain_names())?;
         let chains = bindings
             .into_iter()
@@ -233,7 +236,7 @@ impl DvnGateClient {
         let response = self
             .client
             .post(self.endpoint("/internal/v1/dvn/instances")?)
-            .bearer_auth(&self.config.token)
+            .bearer_auth(self.config.token.as_str())
             .json(&body)
             .send()
             .await
@@ -264,7 +267,7 @@ impl DvnGateClient {
         let response = self
             .client
             .get(endpoint)
-            .bearer_auth(&self.config.token)
+            .bearer_auth(self.config.token.as_str())
             .send()
             .await
             .map_err(|error| {
@@ -316,7 +319,7 @@ impl DvnGateClient {
             validate_registry(&snapshot, self.config.environment, &chains)?;
         }
         self.register(snapshot.revision, &digest, &chains).await?;
-        if self.providers.generation() != generation {
+        if self.providers.serving_generation() != generation {
             return Err(policy_error("DVN runtime roster changed during ACK"));
         }
         self.fence
@@ -333,9 +336,12 @@ impl DvnGateClient {
     }
 
     pub(crate) async fn ready(&self) -> bool {
+        // The serving generation, not the pinned one: the acknowledgement covers what the
+        // process serves, so a request that started on an older generation must not be refused
+        // for being older once the serving one is acknowledged.
         self.state.read().await.as_ref().is_some_and(|state| {
             state.acknowledged_at.elapsed() < READY_WINDOW
-                && state.provider_generation == self.providers.generation()
+                && state.provider_generation == self.providers.serving_generation()
         })
     }
 
@@ -370,11 +376,11 @@ impl DvnGateClient {
         // and this loop starting must still be acknowledged ahead of the period.
         let mut attempted_generation = match self.state.read().await.as_ref() {
             Some(state) => state.provider_generation,
-            None => self.providers.generation(),
+            None => self.providers.serving_generation(),
         };
         loop {
             tokio::time::sleep(poll).await;
-            let generation = self.providers.generation();
+            let generation = self.providers.serving_generation();
             // A failed attempt for a generation is retried on the period, not on every poll.
             if last_attempt.elapsed() < period && generation == attempted_generation {
                 continue;
@@ -562,7 +568,7 @@ impl DvnGateClient {
                 self.endpoint("/internal/v1/dvn/authorize")
                     .map_err(refused(Outcome::GateError))?,
             )
-            .bearer_auth(&self.config.token)
+            .bearer_auth(self.config.token.as_str())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(raw_request.clone())
             .send()
@@ -624,6 +630,15 @@ impl DvnGateClient {
                 error: policy_error("DVN permit superseded during authorization"),
             });
         }
+        // The Gate's own audit trail is keyed by this id; without it here a signature cannot be
+        // tied to the decision that allowed it. Debug-formatted, so a hostile value cannot
+        // forge a log line.
+        tracing::info!(
+            decision_id = ?permit.decision_id,
+            policy_revision = permit.policy_revision,
+            safety_epoch = permit.safety_epoch,
+            "DVN signing permit verified"
+        );
         Ok(authorization.with_revision_fence(
             self.fence.clone(),
             permit.policy_revision,

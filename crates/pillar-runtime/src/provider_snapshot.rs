@@ -269,7 +269,13 @@ impl ProviderSnapshotHandle {
         self.load().generation
     }
 
-    fn serving(&self) -> Arc<RuntimeProviderSnapshot> {
+    /// The generation serving now, ignoring any pin of this task. For what is tied to the
+    /// process rather than to one request, such as the Gate acknowledgement.
+    pub(crate) fn serving_generation(&self) -> u64 {
+        self.serving().generation
+    }
+
+    pub(crate) fn serving(&self) -> Arc<RuntimeProviderSnapshot> {
         self.read().clone()
     }
 
