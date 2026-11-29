@@ -179,6 +179,12 @@ promoted by family inference. Live checks made by the maintainers against their 
 deployment are retained as maintainer-local evidence. Sections 9 and 13 summarize
 the dated releases, rollout observations and their scope.
 
+Since the mandatory DVN Control Gate (section 26), the offline runs behind these rows
+(`historical_smoke.json`, the parity and component tests) sign through the in-test policy
+`crate::dvn::tests::TestSigningPolicy`, which issues a real signed permit from a test key,
+instead of asking a Control Gate. They still compare the signature and the HTTP answer
+with upstream and say nothing about the Gate, which has its own tests.
+
 Azure-backed Solana evidence includes the public-key/config correspondence in
 section 12. The remaining audit acceptance conditions are centralized in
 `SECURITY.md`, "Where responses still differ from upstream".
@@ -1115,15 +1121,22 @@ Read-only review of the policy code and of #19 to #21, with these results:
 - Gate settings were used untrimmed: a trailing newline from a mounted Secret passed the
   emptiness check and made the bearer header invalid. Fixed;
   `trims_the_whitespace_a_mounted_secret_or_file_leaves_on_gate_settings`.
+- RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3, AVX-512 backend, published 2026-11-29) failed
+  `cargo audit` on every branch. The crate verifies the Gate's registry and permit signatures
+  through `ed25519-dalek` 2.2.0. The backend exists only on a nightly compiler, every build here
+  uses stable Rust, a wrong result can only deny signing, and the patched 5.1.0 is not
+  published, so the advisory is ignored in `.cargo/audit.toml` and `deny.toml` with that
+  reasoning and an instruction to remove it.
 - Documentation gaps closed: key, token and CA rotation order, the Control wire fixture to
   compare, refresh and readiness timing, `sandbox`/`localnet` cannot start, a required
   environment-variable contract change (CHANGELOG "Breaking").
 
 Checks run for these changes, on Rust 1.98.1 at the branch described in the pull request:
-`cargo test --locked -p pillar-core -p pillar-runtime dvn` (8 + 43 passed), the full
-`pillar-core` and `pillar-runtime` suites (832 passed and 15 ignored in `pillar-runtime`),
-`cargo fmt --all --check` and `cargo clippy --workspace --all-targets` with
-`RUSTFLAGS="-D warnings"`.
+`cargo test --locked -p pillar-core -p pillar-runtime dvn` (8 + 45 passed), the full
+`pillar-core` (66 passed) and `pillar-runtime` (834 passed, 15 ignored) suites,
+`cargo +1.94.1 check --workspace --locked --all-targets` (MSRV), `cargo fmt --all --check`,
+`cargo clippy --workspace --all-targets` with `RUSTFLAGS="-D warnings"`, `cargo audit` and
+`cargo deny check` (cargo-audit 0.22.2, cargo-deny 0.20.2, with the ignore above).
 The proxy test stands in for `HTTP_PROXY` with an explicit hostile proxy and the CA test
 only parses a bundle: no TLS handshake against a private CA, no live Gate and no KMS was
 exercised. A policy refusal and a Gate failure both remain HTTP 500, which is a decision for

@@ -389,6 +389,15 @@ Control gave is deliberately not logged, because it can carry policy facts. Tell
 apart with `/ready` (503 while the Gate cannot be confirmed) and
 `pillar_background_task_heartbeat_age_seconds{task="dvn_registry_ack"}`.
 
+The registry and permit signatures are verified with `ed25519-dalek` 2.2.0, which uses
+`curve25519-dalek` 4.1.3. RUSTSEC-2026-0620 (2026-11-29) is a scalar-multiplication
+error in that crate's AVX-512 backend, which 4.x compiles in only on a nightly
+compiler. Builds from this repository use stable Rust, the patched 5.1.0 is not
+published yet, and a wrong result could only make a valid signature look invalid,
+which denies signing. The advisory is ignored in `.cargo/audit.toml` and `deny.toml`
+for that reason. If you build on nightly for an AVX-512 CPU, build with
+`--cfg curve25519_dalek_backend="serial"` or on stable.
+
 ### Rotating the Gate key, token and CA
 
 The Client trusts exactly one registry/permit key, `PILLAR_DVN_GATE_KEY_ID` with
