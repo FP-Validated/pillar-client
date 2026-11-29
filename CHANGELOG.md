@@ -8,6 +8,10 @@ the Prometheus metric names.
 
 Findings are those of the `pillar-client-action-required` audit (131 items); its numbers differ from the same-named entries of earlier releases below.
 
+### Breaking
+
+- The environment-variable contract changes. `PILLAR_DVN_GATE_URL`, `PILLAR_DVN_GATE_TOKEN`, `PILLAR_DVN_GATE_KEY_ID`, `PILLAR_DVN_GATE_PUBLIC_KEY`, `PILLAR_DVN_WORKLOAD_ID` and `PILLAR_DVN_INSTANCE_ID` are required, and `LAYERZERO_ENVIRONMENT` must be `mainnet` or `testnet`: `sandbox` and `localnet` no longer start. A Client that cannot reach a Control Gate holding a signed registry does not start, and one that loses it stops signing. This project versions that contract (see the top of this file), so the release that ships it must not be a patch or minor release.
+
 ### Security
 
 - Require an online DVN Control Gate before signing through any runtime backend. Signed registry enrollment and intent-bound, short-lived permits enforce chain/direction, asset-group, address-role and fleet-wide admission policies. Missing Gate configuration or unavailable policy authority now fails closed; provision Control and the `PILLAR_DVN_*` settings before upgrading a live Client.
@@ -65,6 +69,7 @@ Findings are those of the `pillar-client-action-required` audit (131 items); its
 ### Remediation Review (GA-345 to GA-371)
 
 Findings are those of the Remediation Review round, cited by submission ID because its `M-`, `L-` and `I-` numbers repeat earlier ones.
+This list covers GA-345 to GA-349 and GA-359 to GA-371. No change in this repository addresses GA-350 to GA-358, and the review's disposition of those nine (fixed elsewhere, rejected or still open) is not recorded here; the Release A pull request states that its other 17 unresolved findings were left for later changes.
 
 - GA-360 (L-01): a `oneOf` alternative that asks for no entity (`{ "internal": 0 }`, `{}`, or `{ "internal": "max" }` over a pool without that category) is refused when the strategy loads and again at dispatch. It was met by `allOf` alone, so listing it beside a demanding alternative let a single provider stand in for that alternative's requirement. Configurations that relied on it no longer start; fix the alternative or remove it.
 - GA-369 (L-06): READ target calls decide proxy use with the same predicate as every other HTTP path, so `http://localhost` is no longer routed through the system proxy (with its provider headers and `eth_call` body) while a literal loopback address was not. The decision lives in `pillar_config::is_proxy_exempt_target`.
@@ -80,6 +85,33 @@ Findings are those of the Remediation Review round, cited by submission ID becau
 - GA-345, GA-348: provider body reads have a five-second no-data limit under the existing parser guard. A configured entity gets at most two parser slots per pool. Retained JSON votes have per-chain and per-entity limits in addition to the process cap.
 - GA-362, GA-370: TON account observations reserve capacity before fetching storage, drop unused response fields before decode, and share the bounded blocking decoder with traces. Cancellation stops queued work and signals account preflight; the bounded `ton_core` verification step itself cannot be interrupted.
 - GA-371: Stellar checks the pinned ULN302 separately when the current receive library differs. The pinned library is usable only while EndpointV2 still accepts it, including a migration grace period.
+
+### DVN policy audit follow-up
+
+- The DVN Gate client decides proxy use with `pillar_config::is_proxy_exempt_target`, like every other HTTP path: a literal loopback Gate (the only plain-HTTP form) is no longer sent, with its bearer token and every signing request, through `HTTP_PROXY`. GA-369 had moved the other paths onto that predicate and left this one. Other origins still follow `HTTPS_PROXY` and `NO_PROXY`.
+- A newly published provider generation is acknowledged to the Gate at once instead of at the next ten-second refresh. Readiness is tied to the generation the last acknowledgement covered, so every accepted provider-config change had denied signing, and answered `/ready` 503, for up to ten seconds.
+- `pillar_background_task_heartbeat_age_seconds{task="dvn_registry_ack"}` is new: it ages while the Gate cannot confirm this instance. `dvn_registry_refresh` keeps stamping every attempt, so on its own it read healthy while the Gate refused. Alert on `dvn_registry_ack` above about 15 seconds.
+- `PILLAR_DVN_*` and `PILLAR_DVN_GATE_CA_FILE` values are trimmed. A trailing newline from a mounted Secret or file passed the emptiness check, then made the bearer header invalid, so every Gate request failed to build and startup reported only "DVN instance registration unavailable"; a padded key ID or instance ID mismatched instead.
+- RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3, AVX-512 backend, published 2026-11-29) failed `cargo audit` for every branch. The crate verifies the Gate's Ed25519 registry and permit signatures through `ed25519-dalek` 2.2.0. The advisory is ignored in `.cargo/audit.toml` and `deny.toml` because the backend is compiled in on nightly only, every build here uses stable Rust, a wrong result can only deny signing, and the patched 5.1.0 is not published. Remove the entries when a patched release can be resolved.
+- Documented in README.md and SECURITY.md: the Gate key, token and CA rotation order, the wire fixture to compare with Control, the refresh and readiness timing, that a policy refusal and a Gate failure are both HTTP 500, and that `sandbox` and `localnet` cannot start.
+- `pillar_dvn_authorizations_total{outcome}` is new (`allow`, `deny`, `not_ready`, `facts`, `gate_error`, `invalid_permit`, all rendered from startup when a Gate is configured). Every refusal is HTTP 500 and was logged only as `error_class="internal"`, so a Pod holding the wrong Gate key, which stays ready, was indistinguishable from a policy refusal or an outage. Failures now log their stage and `reason`; `facts` logs its class only.
+- Gate errors carry the HTTP status (`DVN Gate HTTP error 401`, `registration refused (HTTP 403)`) and the transport class (`unavailable (timeout|connect|request)`), and the registry refresh failure log carries its reason. All of these are fixed strings; none contains the token or the Gate's address. The response body of a refusal was always one of these messages, so on a public signing route every caller can read which stage refused.
+- A permit that has run out when a call reaches the signer is refused before the durable audit arms an attempt (`sign_effect`, `sign_owned_effect`). It used to leave a retained `outcome_unknown` attempt that counted against `PILLAR_AUDIT_MAX_ATTEMPTS` although no backend call was made. A permit that runs out during the attempt write still leaves one.
+- CI: every job has a `timeout-minutes`, and `cargo clippy` runs with `--locked` like the test and MSRV jobs.
+- Documented: the permit lifetime against the default KMS admission and audit timeouts, the Docker `HEALTHCHECK` through `/ready` during a Control outage, the rotation check (a Pod holding the old key can report ready), and that restoring Control to an older state needs the Clients restarted.
+
+### DVN policy audit follow-up, third round
+
+- Readiness and the acknowledgement are judged against the provider generation serving now, not the generation the calling request pinned. A request that began before a provider-config publish was refused for being older as soon as the new generation was acknowledged.
+- Each accepted permit logs `DVN signing permit verified` with its `decision_id`, policy revision and safety epoch, so a signature can be tied to Control's audit trail. The durable signing-attempt record still does not carry the id.
+- GA-366: the acceptance window is counted from the start of the block-time read, not from its return, so a slow provider quorum no longer lengthens it.
+- A larger agreeing value from a second provider entity no longer marks a failed quorum as a local overload (`Admission`); it now reports the missing quorum. The vote counted before and still does.
+- The signing-intent digest length-frames the hash and the scopes and uses the domain tag `pillar.dvn-intent/v2`. No collision of the earlier concatenation was found (JSON escaping keeps a scope string from imitating the structure that follows the data), so this is hardening, not a repair. Control never recomputes the digest (it checks its format and echoes it into the permit), so the Gate contract is unchanged.
+- The Gate token is held in `Zeroizing` memory like the other bearer credentials.
+- Removed: `pillar_core::dvn::DenySigningPolicy` (unused here and in `pillar-rpc`; `PillarApp::signing_policy` is a required field, so its comment about a default was wrong) and `pillar_config::ENV_VAR_NAMES` (no consumer, Rust constant names rather than variable names, and already missing `PILLAR_DVN_GATE_CA_FILE`, `PILLAR_AUDIT_*` and the admission and KMS limits). Both crates are `publish = false`.
+- `clippy.toml` bans the type `futures::stream::FuturesUnordered` as well as `::new`, so `FuturesUnordered::default()` and `collect::<FuturesUnordered<_>>()` need the same explicit exemption as the constructor. Only `provider_health/quorum.rs`, the READ command ordering, the client's own fan-out and test code are exempt.
+- CI: the container job also starts the image with every setting valid except the Gate's and requires the Gate refusal, because the existing preflight only showed that some setting is required.
+- Tests added: the production assembly (`from_env_map_with_core_dependencies` without the test policy) against a Gate fixture, covering startup refusal, a permit-gated signature, a denial, and the background acknowledgement of a new roster; `EvmPacketSentResolver::verified_token_sender` over a voted receipt.
 
 ### Changed
 

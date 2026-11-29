@@ -8,3 +8,6 @@ disallowed-methods = [
     { path = "reqwest::Response::json", reason = "read the body under a byte cap and parse it with pillar_core::json" },
     { path = "futures::stream::FuturesUnordered::new", reason = "use provider_health::quorum_requests for provider fan-out so each RPC carries its configured admission key" },
 ]
+disallowed-types = [
+    { path = "futures::stream::FuturesUnordered", reason = "provider fan-out goes through provider_health::quorum_requests so each RPC carries its configured admission key; `FuturesUnordered::default()` and `collect()` would skip that" },
+]

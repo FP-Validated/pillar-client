@@ -1,4 +1,8 @@
 use async_trait::async_trait;
+#[expect(
+    clippy::disallowed_types,
+    reason = "READ command ordering; provider fan-out stays in provider_health::quorum_requests"
+)]
 use futures::{stream::FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
 use pillar_api::{CoreApiApp, SignerInfo};

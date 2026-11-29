@@ -363,6 +363,106 @@ authenticate a trust domain, not a Kubernetes Pod UID. Control availability is n
 part of signing availability; there is no offline-allow mode. Provision Control,
 credentials, trusted keys and a reviewed policy before replacing a live Client.
 
+### Gate transport, timing and outcomes
+
+The Gate client sends its bearer token only to the configured origin: redirects are
+refused, each request has a five-second total deadline, and a response over 2 MiB is
+refused. A literal loopback origin (the only plain-HTTP form) and `localhost` are
+never sent through an environment proxy, the same rule every other HTTP path uses;
+any other origin follows `HTTPS_PROXY` and `NO_PROXY`, so a proxy between a Client
+and Control sees the Gate's destination and traffic volume (not the TLS content).
+`PILLAR_DVN_GATE_CA_FILE` replaces the public roots for the Gate only. `sandbox` and
+`localnet` are not accepted environments: the Gate check fails at startup. The
+`PILLAR_DVN_*` and `PILLAR_DVN_GATE_CA_FILE` values are trimmed of surrounding
+whitespace, so a trailing newline from a mounted Secret is harmless. The token is held in
+memory that is wiped on drop; the environment it was read from and the header copy
+`reqwest` makes for each request are not.
+
+A Client that cannot reach the Gate, or finds no registry revision, does not start.
+While running, the registry is re-read and acknowledged every 10 seconds and at once
+after an accepted provider-config change. A failed refresh ends readiness
+immediately and revokes issued permits; an acknowledgement older than 25 seconds ends
+it too. A permit is valid for at most 2,000 ms on the Client's monotonic clock and
+its wall-clock expiry, and may be issued up to 250 ms ahead of the Client's clock.
+Those two seconds run on through the Client's own queueing: the KMS admission wait
+(`PILLAR_ADMISSION_WAIT_MS`, default 2000) and, with durable audit, the attempt write
+(`PILLAR_AUDIT_TIMEOUT_MS`, default 2000) are each as long as the whole permit. A call
+that reaches its backend after the permit ran out fails with `DVN permit expired
+before backend invocation` although Control allowed it. With durable audit, a permit
+already spent when the call reaches the signer is refused before an attempt is armed
+and leaves no `outcome_unknown` record; one that runs out during the attempt write
+still leaves one. The retry is authorized again and is not counted twice against a
+count limit.
+
+Every refusal is HTTP 500, but not with the same body. The response carries a fixed
+message that names the stage: `DVN signing denied by policy`, `DVN registry is not
+acknowledged or is stale`, `DVN Gate HTTP error <status>`, `DVN authorization
+unavailable (timeout|connect|request)`, `Invalid DVN signature`, `DVN permit binding,
+revision or lifetime mismatch`, and so on. On a public signing route
+(`PILLAR_PUBLIC_SIGN_ROUTES=true`) every caller sees that message, so a caller can
+tell a policy refusal from a Gate outage, a stale registry or a key mismatch. Control's
+own reason for a refusal is neither returned nor logged, because it can carry policy
+facts. Operators have `pillar_dvn_authorizations_total{outcome}` (`allow`, `deny`,
+`not_ready`, `facts`, `gate_error`, `invalid_permit`, all rendered from startup) and a
+log line with the stage and a `reason` for every failure, which for a Gate error
+includes the HTTP status or the transport class. The `facts` outcome, where the request
+could not be built from the verified packet, logs only its class, because that error
+can carry provider text. `/ready` answers 503 only while the registry cannot be
+confirmed: a Pod that holds the wrong key reports ready and counts `invalid_permit`.
+Watch `pillar_background_task_heartbeat_age_seconds{task="dvn_registry_ack"}` for the
+registry side.
+
+Every permit that is accepted logs `DVN signing permit verified` at INFO, inside the
+request's log span, with the permit's `decision_id`, policy revision and safety epoch.
+That id is the key of Control's own audit trail, so it is how a signature in this
+Client's log is tied to the decision that allowed it. The durable signing-attempt audit
+record does not carry it; adding it is a change to that record's schema and was not made.
+
+The registry and permit signatures are verified with `ed25519-dalek` 2.2.0, which uses
+`curve25519-dalek` 4.1.3. RUSTSEC-2026-0620 (2026-11-29) is a scalar-multiplication
+error in that crate's AVX-512 backend, which 4.x compiles in only on a nightly
+compiler. Builds from this repository use stable Rust, the patched 5.1.0 is not
+published yet, and a wrong result could only make a valid signature look invalid,
+which denies signing. The advisory is ignored in `.cargo/audit.toml` and `deny.toml`
+for that reason. If you build on nightly for an AVX-512 CPU, build with
+`--cfg curve25519_dalek_backend="serial"` or on stable.
+
+### Rotating the Gate key, token and CA
+
+The Client trusts exactly one registry/permit key, `PILLAR_DVN_GATE_KEY_ID` with
+`PILLAR_DVN_GATE_PUBLIC_KEY`. Rotating it opens a window in which signing is denied
+by design: a Client pinned to the old key refuses everything Control signs with the
+new one, and the reverse. The order recorded by the 2026-11-17 change review (F-01)
+is: roll the new signing key to every Control instance, publish the same policy
+again through Control so that the registry and the policy are resealed under it,
+then roll the new key ID and public key to every Client. Control's own deployment
+guide is authoritative for its steps. An unchanged registry revision is **not**
+evidence that the Client rollout finished, because a content-identical reseal keeps
+the revision and digest, and `/ready` is not either: a Pod still pinned to the old key
+either keeps the registry it already applied and reports ready, or fails its refresh
+and reports not ready (which one depends on whether Control re-sends an unchanged
+revision), and in both cases refuses every permit signed with the new key. Confirm that
+each Pod was restarted with the new key ID and public key, answers `/ready`, and counts
+`allow` rather than `invalid_permit` in `pillar_dvn_authorizations_total`.
+
+`PILLAR_DVN_GATE_TOKEN` and the CA bundle are read once at startup, so a rotation
+takes a restart; Pods authenticate independently, so a rolling restart keeps the
+others signing. When the Gate's server certificate changes issuer, put the old and
+the new CA in the bundle for the overlap.
+
+### Restoring or rebuilding Control
+
+A Client never lowers what it has seen from Control. The highest policy revision and
+safety epoch of any permit it accepted, and the registry revision it applied, are held
+for the life of the process: a permit below either is refused as `DVN permit binding,
+revision or lifetime mismatch`, and a registry with a lower revision, or the same
+revision with another digest, is refused as `rollback or conflicting revision`.
+Restoring Control's database from a backup, or rebuilding it, to a state older than a
+running Client has seen therefore makes that Client refuse every permit until it is
+restarted. Restart the Clients after such a restore, once Control is serving. Whether
+Control re-sends a lower registry to a Client that asks for what follows a higher
+revision is Control's behavior and was not checked from this repository.
+
 ## Durable signing audit (default disabled)
 
 `PILLAR_AUDIT_ENABLED=false` is the default. Enabling it preserves synchronous
@@ -867,12 +967,17 @@ operator-side control is named where one exists.
   the scanned event to the resolved packet, but the preimage is the committee's: give every
   Canton deployment its own committee key set (L-55).
 - A request is refused with the `Expiration has already passed` 400 if the signing window,
-  `expiration` plus the maximum-expiration grace period counted from the block time the
-  expiry check read (through the whole second that equals that bound, as the check accepts
-  it), has closed on the local monotonic clock when the key is about to be used. The check
-  runs after readiness and before the policy gate, and again before each wallet. The block
-  time is read from the destination chain's providers, so this bounds the time between that
-  reading and signing; it does not shorten the grace period (GA-366).
+  `expiration` plus the maximum-expiration grace period counted from the start of the
+  block-time read the expiry check made (through the whole second that equals that bound, as
+  the check accepts it), has closed on the local monotonic clock when the key is about to be
+  used. The check runs after readiness and before the policy gate, and again before each
+  wallet. The block time is read from the destination chain's providers, so this bounds the
+  time between that reading and signing; it does not shorten the grace period. Counting from
+  the start of the read means a slow provider quorum cannot stretch the window. The head's own
+  age is still counted as window the destination may already have used: up to one block
+  interval, and up to a second more for a chain whose timestamp is a truncated wall clock
+  (Canton). The window is therefore slightly longer than the destination's, never shorter
+  (GA-366).
 - Dependency limits. An AWS profile's `duration_seconds` is sent only when this service
   assumes the role itself: a role with `source_profile` or `credential_source`; a profile
   that sets it with `web_identity_token_file` or `mfa_serial` is refused (I-07). The SSO token

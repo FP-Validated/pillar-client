@@ -199,4 +199,123 @@ mod tests {
             None
         );
     }
+
+    #[derive(Clone)]
+    struct ReceiptTransport {
+        receipt: Arc<std::sync::Mutex<Value>>,
+        calls: Arc<std::sync::Mutex<Vec<Value>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::provider_health::JsonRpcTransport for ReceiptTransport {
+        async fn post_json(
+            &self,
+            _url: String,
+            _headers: HashMap<String, String>,
+            body: Value,
+        ) -> Result<Value, String> {
+            self.calls.lock().unwrap().push(body);
+            Ok(json!({"jsonrpc": "2.0", "id": 1, "result": *self.receipt.lock().unwrap()}))
+        }
+
+        async fn get_json(
+            &self,
+            _url: String,
+            _headers: HashMap<String, String>,
+        ) -> Result<Value, String> {
+            Err("unexpected GET".into())
+        }
+    }
+
+    /// The part of the packet resolver the Gate request depends on for token-sender rules: it
+    /// re-reads the receipt through the provider quorum and answers only for an EVM source.
+    #[tokio::test]
+    async fn the_evm_resolver_returns_the_oft_sender_from_the_voted_receipt_and_only_for_evm_sources(
+    ) {
+        use pillar_config::{ProviderConfig, ProviderUri, StaticProviderConfig};
+        let (mut event, binding, mut receipt) = fixture();
+        // The voted receipt numbers its logs by position, and the evidence names that position.
+        receipt.logs[0].log_index = "0".into();
+        receipt.logs[1].log_index = "1".into();
+        let Some(SourceEvidence::Evm(evidence)) = &mut event.source_evidence else {
+            unreachable!("the fixture has EVM evidence");
+        };
+        evidence.packet_log_index = 0;
+
+        let getter = StaticProviderConfig::new(
+            IndexMap::from([(
+                "ethereum".to_string(),
+                ProviderConfig::with_distinct_entities(
+                    vec![ProviderUri::Uri("https://eth-rpc.example/".to_string())],
+                    1,
+                ),
+            )]),
+            None,
+        )
+        .unwrap();
+        let transport = ReceiptTransport {
+            receipt: Arc::new(std::sync::Mutex::new(
+                serde_json::to_value(&receipt).unwrap(),
+            )),
+            calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let resolver = EvmPacketSentResolver::new(
+            &crate::provider_snapshot::ProviderSnapshotHandle::from_getter(&getter),
+            transport.clone(),
+            EvmPacketSentResolverConfig {
+                chain_name_by_eid: HashMap::new(),
+                packet_sent_bindings_by_chain_name: HashMap::new(),
+                trusted_solana_endpoint_program_ids: HashSet::new(),
+                trusted_solana_send_library_addresses: HashSet::new(),
+                trusted_starknet_endpoint_addresses: HashSet::new(),
+                trusted_stellar_endpoint_addresses: HashSet::new(),
+                trusted_ton_packet_emitters_by_chain_name: HashMap::new(),
+                trusted_move_packet_emitters_by_chain_name: HashMap::new(),
+                aptos_v1_source: None,
+                max_eth_get_logs_block_range_by_chain_name: HashMap::new(),
+            },
+        );
+
+        let sender = resolver
+            .verified_token_sender(&event, &binding)
+            .await
+            .unwrap()
+            .expect("the receipt carries the OFTSent of this packet");
+        assert_eq!(
+            sender.address,
+            format!("0x{}{}", "00".repeat(12), "55".repeat(20))
+        );
+        let voted = receipt.clone().normalize(&event.tx_hash).unwrap();
+        assert_eq!(
+            sender.evidence_digest,
+            pillar_core::dvn::json_sha256(&voted).unwrap(),
+            "the digest binds the receipt the providers agreed on"
+        );
+        let calls = transport.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["method"], "eth_getTransactionReceipt");
+        assert_eq!(calls[0]["params"], json!([event.tx_hash]));
+
+        // No EVM evidence: the question is not asked of any provider.
+        let mut native = event.clone();
+        native.source_evidence = None;
+        assert!(resolver
+            .verified_token_sender(&native, &binding)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(transport.calls.lock().unwrap().len(), 1);
+
+        // Providers that agree on a receipt from another block are a refusal, not a sender.
+        let mut moved = receipt;
+        moved.block_hash = "0x45".into();
+        for log in &mut moved.logs {
+            log.block_hash = "0x45".into();
+        }
+        *transport.receipt.lock().unwrap() = serde_json::to_value(&moved).unwrap();
+        assert!(resolver
+            .verified_token_sender(&event, &binding)
+            .await
+            .is_err());
+    }
 }

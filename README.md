@@ -10,8 +10,10 @@ binary against LayerZero `mainnet` and `testnet`.
 
 ## Status
 
-- Supported LayerZero environments: `mainnet`, `testnet` (`sandbox`/`localnet`
-  are accepted for local experimentation).
+- Supported LayerZero environments: `mainnet`, `testnet`. `sandbox`/`localnet` are
+  recognised by the configuration tooling but cannot sign: the mandatory DVN
+  Control Gate accepts only `mainnet` and `testnet`, and the process refuses to
+  start otherwise.
 - ULN version handling has two levels, and they are easy to confuse:
   - `ulnSendVersion` on the request picks the **builder**: `V2` selects the
     legacy packet builder, `V301` and `V302` both select the V3 builder, and
@@ -166,7 +168,9 @@ The image runs as a non-root user, pins its base images by digest, defaults to
 `SERVER_PORT=8080`, and health-checks `GET /ready` with `pillar healthcheck`,
 which exits 0 only on a 200. The runtime stage installs no packages: the CA bundle
 is copied from the digest-pinned builder, and the image has no `curl`. Use `GET /`
-for liveness.
+for liveness. `/ready` includes the Control Gate (see below): while Control is
+unreachable the container turns unhealthy, and a restart cannot clear that, because
+startup needs the Gate too. Do not attach a restart-on-unhealthy policy to it.
 
 ### Source and release images
 
@@ -184,19 +188,19 @@ All configuration is environment based. Required:
 | Variable | Meaning |
 | --- | --- |
 | `SERVER_PORT` | TCP port to bind. |
-| `LAYERZERO_ENVIRONMENT` | `mainnet` or `testnet` for the mandatory DVN policy gate. The configuration tooling also recognizes `sandbox`/`localnet`; these are not policy-gated signing environments. |
+| `LAYERZERO_ENVIRONMENT` | `mainnet` or `testnet`. The configuration tooling also recognizes `sandbox`/`localnet`, but the mandatory DVN policy gate accepts only `mainnet` and `testnet`: with `sandbox` or `localnet` the process refuses to start, so those environments cannot sign. |
 | `PROVIDER_CONFIG_TYPE` | `LOCAL`, `S3`, or `GCS`. |
 | `SIGNER_TYPE` | `KMS`, `MNEMONIC`, or `LOCAL_MNEMONIC`. |
 | `PILLAR_API_AUTH_TOKENS` | Comma-separated bearer tokens accepted on authenticated routes. Each must be at least 32 characters. |
 | `PILLAR_PUBLIC_SIGN_ROUTES` | `true` serves `POST /` and `POST /v2/resolve-and-sign` without a bearer. Anything else, including unset, keeps them authenticated. Required for deployments that receive LayerZero DVN traffic, since LayerZero calls a registered endpoint with no credential of yours. Scoped to those two routes; the tokens above stay required either way. |
 | `PILLAR_API_AUTH_ENABLED` | `false` serves **every** route without a bearer, including `/signer-info`, `/provider-health/report` and `/metrics`, and makes `PILLAR_API_AUTH_TOKENS` optional. Anything else, including unset, keeps authentication on. Only for deployments already restricted at the network edge — e.g. an ingress source-IP allowlist — because it exposes signer identity and internal state to any caller that reaches the port. |
-| `PILLAR_DVN_GATE_URL` | HTTPS origin of the Control Gate. Plain HTTP is allowed only for loopback development. |
+| `PILLAR_DVN_GATE_URL` | HTTPS origin of the Control Gate. Plain HTTP is allowed only for a literal loopback address, for development. Requests to a literal loopback address or `localhost` never go through an environment proxy; any other origin follows `HTTPS_PROXY`/`NO_PROXY`. |
 | `PILLAR_DVN_GATE_CA_FILE` | Optional path to a PEM CA bundle for an HTTPS Gate. Replaces the public roots only for Gate traffic; hostname and signed registry/permit verification still apply. |
 | `PILLAR_DVN_GATE_TOKEN` | Dedicated `dvn-client` workload credential; keep it in the Client Secret, never policy YAML. |
 | `PILLAR_DVN_GATE_KEY_ID` | Expected Ed25519 registry/permit signing key ID. |
 | `PILLAR_DVN_GATE_PUBLIC_KEY` | Base64-encoded 32-byte Ed25519 public key, not the private signing seed. |
 | `PILLAR_DVN_WORKLOAD_ID` | Authenticated workload ID registered with Control. |
-| `PILLAR_DVN_INSTANCE_ID` | Unique Pod/process instance name matching that workload's configured prefix. |
+| `PILLAR_DVN_INSTANCE_ID` | Unique Pod/process instance name matching that workload's configured prefix; two replicas must not share one value (on Kubernetes, for example, the Pod name from the downward API `metadata.name`). |
 
 Provider configuration is upstream's `providers-v2.json` plus `quorum-strategy.json`
 (`gasolina-audit` `213cd500`), both required; the retired `{ uris, quorum }` map is
@@ -324,7 +328,8 @@ retained; a retry revalidates and appends a new attempt. See the durable signing
 section in [SECURITY.md](SECURITY.md) before enabling it.
 
 Production guidance: use `SIGNER_TYPE=KMS`. Mnemonic backends exist for local
-development and tests; they keep key material in the process environment.
+development and tests; they keep key material in the process environment. They are
+subject to the mandatory Control Gate below, so a local run needs a reachable Control.
 
 ### Mandatory selective signing policy
 
@@ -355,6 +360,21 @@ issued permits (at most two seconds) and already-dispatched KMS operations canno
 be recalled. A Control/Postgres outage stops new signing, unlike an RPC gateway's
 last-known-good routing mode. Never roll back to an ungated binary as an automatic
 availability fix. See [SECURITY.md](SECURITY.md#mandatory-dvn-control-gate).
+
+The Client and Control must agree on the DVN wire v1 contract.
+`crates/pillar-core/tests/fixtures/dvn-wire-v1.json` (6,484 bytes, SHA-256
+`a35d1d1eab1d23d02d794d705e730b1f692e3b181ae0853f0f8b6a32c60bcd6d`) is the copy
+both repositories test against; the 2026-11-17 change review found the two copies
+identical. Compare the hashes before pairing a Client with a Control build.
+
+The Gate is part of startup: a Client that cannot enroll and apply a registry does
+not start. While running, the registry is re-read and re-acknowledged every 10
+seconds, and at once after an accepted provider-config change (which would otherwise
+end readiness until the next period). A failed refresh ends readiness immediately;
+without a successful acknowledgement readiness also lapses after 25 seconds. While
+not ready, signing is refused and `/ready` answers 503. Key, token and CA rotation
+has an order that matters: see
+[SECURITY.md](SECURITY.md#rotating-the-gate-key-token-and-ca).
 
 ## HTTP API
 
@@ -464,7 +484,12 @@ log line on its own.
   background loop last stamped its heartbeat: `provider_config_refresh` (60s
   interval, remote provider config only) stamps after each refresh attempt
   finishes, while `provider_rank_refresh` (150s) and
-  `provider_health_cache_refresh` (15s) stamp as each iteration starts. Also
+  `provider_health_cache_refresh` (15s) stamp as each iteration starts.
+  `dvn_registry_refresh` (about 10s) stamps every Gate registry refresh attempt,
+  successful or not, while `dvn_registry_ack` stamps only an attempt that applied
+  and acknowledged a registry: its age is how long this instance has gone without
+  a confirmed acknowledgement. A failed refresh already refuses signing, as does an
+  age past 25s, so alert above about 15s. Also
   computed at scrape time, which is what makes a loop that panicked, hung or was
   never started visible at all: alert above roughly three times the interval. A
   value bounded under its interval is a loop keeping up. It does not tell you
@@ -474,6 +499,16 @@ log line on its own.
   metrics: the loop stays healthy here while
   `pillar_provider_config_refresh_total{result}` and
   `pillar_provider_config_age_seconds` carry the failure.
+- `pillar_dvn_authorizations_total{outcome}` — every signing request that reaches
+  the Control Gate counts once, by `outcome`: `allow`; `deny` (Control refused by
+  policy); `not_ready` (registry not acknowledged, or changed during the call);
+  `facts` (the request could not be built from the verified packet); `gate_error`
+  (transport, HTTP status or response); `invalid_permit` (a permit that did not
+  verify: wrong key, binding, lifetime or superseded). All six render from startup
+  when a Gate is configured. A Pod holding the wrong Gate key is ready and counts
+  `invalid_permit`, so alert on `increase()` of `gate_error`, `invalid_permit` and
+  `not_ready`; `deny` is the policy working. See SECURITY.md,
+  "Gate transport, timing and outcomes".
 - `pillar_signer_errors_total{backend}` — signing and key-fetch failures per
   signer backend
 - `pillar_provider_request_errors_total{chain,kind}` — source-event resolution

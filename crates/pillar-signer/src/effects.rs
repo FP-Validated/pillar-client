@@ -72,6 +72,17 @@ async fn run_sign<F: Future<Output = Result<Vec<u8>, SignerError>>>(
     future: F,
 ) -> Result<Vec<u8>, SignerError> {
     let lease = pillar_core::dvn::current_signing_lease();
+    // Before an attempt is armed in the durable store: a permit that ran out while this call
+    // queued for KMS capacity has earned no backend call, and an armed attempt is retained as
+    // `outcome_unknown` and counted against the namespace quota for good.
+    if let Some(lease) = &lease {
+        if let Err(error) = lease.check() {
+            if let Some(permit) = &mut permit {
+                permit.finish(Outcome::TimedOut);
+            }
+            return Err(SignerError::Message(error.to_string()));
+        }
+    }
     let record = match identity {
         Some(identity) => match audit::begin_effect(identity, digest, algorithm).await {
             Ok(record) => record,
@@ -166,6 +177,16 @@ where
         }
         SignerError::Audit("durable audit: unresolved effective key identity".into())
     })?;
+    // As in `run_sign`: refuse an expired permit before the attempt is armed. The worker checks
+    // again when the backend call is about to start.
+    if let Some(lease) = &lease {
+        if let Err(error) = lease.check() {
+            if let Some(permit) = &mut permit {
+                permit.finish(Outcome::TimedOut);
+            }
+            return Err(SignerError::Message(error.to_string()));
+        }
+    }
     let record = match audit::begin_effect(identity, digest, algorithm).await {
         Ok(Some(record)) => record,
         Ok(None) => {
@@ -377,3 +398,7 @@ pub(crate) async fn local_returned(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "effects_tests.rs"]
+mod tests;

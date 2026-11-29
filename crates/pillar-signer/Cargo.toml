@@ -43,3 +43,7 @@ spki.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+# Signs a short-lived permit for the expiry tests; the same crate the verifier decodes with.
+base64.workspace = true

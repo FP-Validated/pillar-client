@@ -188,21 +188,6 @@ pub trait SigningPolicy: Send + Sync + 'static {
     ) -> Result<SigningAuthorization, AppCoreError>;
 }
 
-/// A missing gate is an explicit denial, including manually composed applications.
-pub struct DenySigningPolicy;
-#[async_trait]
-impl SigningPolicy for DenySigningPolicy {
-    async fn authorize(
-        &self,
-        _: &VerifiedEnvelope<'_>,
-        _: &dyn SentEventResolver,
-        _: &str,
-        _: Vec<SigningScope>,
-    ) -> Result<SigningAuthorization, AppCoreError> {
-        Err(policy_error("DVN Gate is not configured"))
-    }
-}
-
 pub struct TokenSenderEvidence {
     pub address: String,
     pub evidence_digest: String,
@@ -442,9 +427,16 @@ pub fn intent_digest(
         return Err(policy_error("Duplicate signing wallet scope"));
     }
     let mut hash = Sha256::new();
-    hash.update(b"pillar.dvn-intent/v1\0");
+    let scopes_json =
+        serde_json::to_vec(&canonical).map_err(|_| policy_error("Invalid signing scope"))?;
+    // Both parts are length-framed, so no byte can move between the signed data and the scopes
+    // without changing the digest. Only this process compares it: the Gate echoes it into the
+    // permit and never recomputes it (it never sees the data).
+    hash.update(b"pillar.dvn-intent/v2\0");
+    hash.update((data.len() as u64).to_be_bytes());
     hash.update(data);
-    hash.update(serde_json::to_vec(&canonical).map_err(|_| policy_error("Invalid signing scope"))?);
+    hash.update((scopes_json.len() as u64).to_be_bytes());
+    hash.update(scopes_json);
     Ok(hex::encode(hash.finalize()))
 }
 

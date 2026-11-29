@@ -418,6 +418,7 @@ where
     let mut pending = calls.into_iter().enumerate();
     #[expect(
         clippy::disallowed_methods,
+        clippy::disallowed_types,
         reason = "READ command ordering, not provider dispatch"
     )]
     let mut running = FuturesUnordered::new();

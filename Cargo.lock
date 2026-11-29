@@ -3311,6 +3311,7 @@ dependencies = [
  "aws-sdk-kms",
  "azure_core",
  "azure_security_keyvault_keys",
+ "base64",
  "bech32",
  "bip32",
  "bip39",

@@ -1,3 +1,5 @@
+// The provider fan-out boundary: the one module that names `FuturesUnordered` (see clippy.toml).
+#![allow(clippy::disallowed_types)]
 use super::*;
 use futures::stream::FuturesUnordered;
 use pillar_config::provider_validation::{
@@ -76,25 +78,37 @@ impl JsonQuorumBudget {
         })
     }
 
-    fn grow(&self, lease: &mut JsonMemoryLease, entity: &str, bytes: usize) -> bool {
+    fn grow(&self, lease: &mut JsonMemoryLease, entity: &str, bytes: usize) -> Growth {
         if !Arc::ptr_eq(&self.used, &lease.budget.used) {
-            return false;
+            return Growth::Full;
         }
         if bytes <= lease.bytes {
-            return true;
+            return Growth::Fits;
         }
         // Agreement can reuse a representative, but cannot charge a bigger one
-        // to a different provider's share.
-        if lease.entity.as_ref() != entity
-            || !self
-                .lock()
-                .charge(self.limit, &lease.chain, &lease.entity, bytes - lease.bytes)
+        // to a different provider's share. That is not a shortage of capacity: the
+        // vote still counts and the retained value stays.
+        if lease.entity.as_ref() != entity {
+            return Growth::OtherEntity;
+        }
+        if !self
+            .lock()
+            .charge(self.limit, &lease.chain, &lease.entity, bytes - lease.bytes)
         {
-            return false;
+            return Growth::Full;
         }
         lease.bytes = bytes;
-        true
+        Growth::Fits
     }
+}
+
+/// Whether an agreeing value could take over the representative a lease already holds.
+enum Growth {
+    Fits,
+    /// The lease belongs to another provider entity, which a bigger value cannot be charged to.
+    OtherEntity,
+    /// The entity's or the chain's share, or the process budget, has no room for it.
+    Full,
 }
 
 impl JsonRetention {
@@ -463,24 +477,27 @@ impl<'a> ExactQuorumAccumulator<'a, Value> {
             self.record(index, Some((fingerprint, value)));
             return Ok(true);
         }
-        let grew = self
+        let growth = self
             .voters
             .get_mut(&fingerprint)
             .and_then(|candidate| candidate.lease.as_mut())
-            .is_some_and(|lease| budget.grow(lease, entity, bytes));
-        if grew {
-            self.record(index, Some((fingerprint, value)));
-            return Ok(true);
-        }
-        let has_lease = self
-            .voters
-            .get(&fingerprint)
-            .is_some_and(|candidate| candidate.lease.is_some());
-        if has_lease {
-            self.deferred
-                .get_or_insert(pillar_core::execution::BudgetError::Overloaded);
-            self.record_withheld(index, fingerprint);
-            return Ok(false);
+            .map(|lease| budget.grow(lease, entity, bytes));
+        match growth {
+            Some(Growth::Fits) => {
+                self.record(index, Some((fingerprint, value)));
+                return Ok(true);
+            }
+            Some(Growth::OtherEntity) => {
+                self.record_withheld(index, fingerprint);
+                return Ok(false);
+            }
+            Some(Growth::Full) => {
+                self.deferred
+                    .get_or_insert(pillar_core::execution::BudgetError::Overloaded);
+                self.record_withheld(index, fingerprint);
+                return Ok(false);
+            }
+            None => {}
         }
         let Some(lease) = budget.reserve(chain, entity, bytes) else {
             self.deferred
@@ -976,6 +993,29 @@ mod tests {
             .unwrap();
         assert!(accumulator.unambiguous_result().is_none());
         assert!(accumulator.finish("test").is_err());
+    }
+
+    /// The lower index answers with the larger value of a fingerprint another entity's smaller
+    /// value already holds: it cannot take over that entity's share, but the vote counts and
+    /// nothing local is exhausted, so a failed quorum must not read as an overload.
+    #[test]
+    fn a_larger_agreeing_value_from_another_entity_is_not_a_capacity_refusal() {
+        let config = pool(uris(3), 3);
+        let mut accumulator = ExactQuorumAccumulator::new(rule(&config), 0..3);
+        let budget = JsonQuorumBudget::new(MAX_JSON_QUORUM_CANDIDATE_BYTES);
+        let small = Value::String("x".into());
+        let large = Value::String("x".repeat(512));
+        for (index, value) in [(1, small), (0, large)] {
+            accumulator
+                .record_json_result_with_budget(index, "same".into(), value, &budget)
+                .unwrap();
+        }
+        accumulator
+            .record_result(2, Err(RpcError::Unavailable))
+            .unwrap();
+        assert_eq!(accumulator.successful_voter_count(), 2);
+        let error = accumulator.finish("test").unwrap_err();
+        assert!(!matches!(error, AppCoreError::Admission(_)), "{error:?}");
     }
 
     #[test]
