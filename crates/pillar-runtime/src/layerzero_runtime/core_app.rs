@@ -129,3 +129,75 @@ impl SentEventResolver for UlnV2SdkFactoryResolver {
         self.inner.refresh_uln_v2_sent_event(sent_event).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pillar_core::dvn::{AssetBinding, AssetCodec, TokenSenderEvidence};
+
+    struct VerifiedSender;
+
+    #[async_trait::async_trait]
+    impl SentEventResolver for VerifiedSender {
+        async fn get_lz_sent_event(
+            &self,
+            _: &str,
+            _: &pillar_core::LzMessageId,
+        ) -> Result<pillar_core::LzSentEvent, AppCoreError> {
+            Err(AppCoreError::Internal("not used".into()))
+        }
+        async fn verified_token_sender(
+            &self,
+            _: &LzSentEvent,
+            _: &AssetBinding,
+        ) -> Result<Option<TokenSenderEvidence>, AppCoreError> {
+            Ok(Some(TokenSenderEvidence {
+                address: "0xsender".into(),
+                evidence_digest: "digest".into(),
+            }))
+        }
+    }
+
+    /// `SentEventResolver::verified_token_sender` defaults to `Ok(None)`, which reads as "sender
+    /// unknown". A wrapper that forgets to forward it turns every verified sender into an unknown
+    /// one with no error, so the wrapper the service runs is held to forwarding it.
+    #[tokio::test]
+    async fn the_service_resolver_wrapper_forwards_the_verified_token_sender() {
+        let wrapper = UlnV2SdkFactoryResolver {
+            inner: Arc::new(VerifiedSender),
+        };
+        let event = pillar_core::LzSentEvent {
+            lz_message_id: pillar_core::LzMessageId {
+                pathway_id: pillar_core::PathwayId {
+                    src_chain_name: "ethereum".into(),
+                    dst_chain_name: "bsc".into(),
+                    extra: IndexMap::new(),
+                },
+                nonce: 1,
+                uln_send_version: Value::from("V302"),
+            },
+            message: "0x".into(),
+            tx_hash: "0xabc".into(),
+            source_evidence: None,
+            read_block_pins: vec![],
+            extra: IndexMap::new(),
+        };
+        let binding = AssetBinding {
+            id: "oft".into(),
+            asset_id: "token".into(),
+            asset_group: "group".into(),
+            src_eid: 30101,
+            dst_eid: 30102,
+            src_oapp: format!("0x{}", "11".repeat(32)),
+            dst_oapp: format!("0x{}", "22".repeat(32)),
+            codec: AssetCodec::OftV1,
+            shared_decimals: 6,
+        };
+        let sender = wrapper
+            .verified_token_sender(&event, &binding)
+            .await
+            .unwrap()
+            .expect("the inner resolver verified a sender");
+        assert_eq!(sender.address, "0xsender");
+    }
+}
