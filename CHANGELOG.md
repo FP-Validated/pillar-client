@@ -8,6 +8,10 @@ the Prometheus metric names.
 
 Findings are those of the `pillar-client-action-required` audit (131 items); its numbers differ from the same-named entries of earlier releases below.
 
+### Breaking
+
+- The environment-variable contract changes. `PILLAR_DVN_GATE_URL`, `PILLAR_DVN_GATE_TOKEN`, `PILLAR_DVN_GATE_KEY_ID`, `PILLAR_DVN_GATE_PUBLIC_KEY`, `PILLAR_DVN_WORKLOAD_ID` and `PILLAR_DVN_INSTANCE_ID` are required, and `LAYERZERO_ENVIRONMENT` must be `mainnet` or `testnet`: `sandbox` and `localnet` no longer start. A Client that cannot reach a Control Gate holding a signed registry does not start, and one that loses it stops signing. This project versions that contract (see the top of this file), so the release that ships it must not be a patch or minor release.
+
 ### Security
 
 - Require an online DVN Control Gate before signing through any runtime backend. Signed registry enrollment and intent-bound, short-lived permits enforce chain/direction, asset-group, address-role and fleet-wide admission policies. Missing Gate configuration or unavailable policy authority now fails closed; provision Control and the `PILLAR_DVN_*` settings before upgrading a live Client.
@@ -80,6 +84,13 @@ Findings are those of the Remediation Review round, cited by submission ID becau
 - GA-345, GA-348: provider body reads have a five-second no-data limit under the existing parser guard. A configured entity gets at most two parser slots per pool. Retained JSON votes have per-chain and per-entity limits in addition to the process cap.
 - GA-362, GA-370: TON account observations reserve capacity before fetching storage, drop unused response fields before decode, and share the bounded blocking decoder with traces. Cancellation stops queued work and signals account preflight; the bounded `ton_core` verification step itself cannot be interrupted.
 - GA-371: Stellar checks the pinned ULN302 separately when the current receive library differs. The pinned library is usable only while EndpointV2 still accepts it, including a migration grace period.
+
+### DVN policy audit follow-up
+
+- The DVN Gate client decides proxy use with `pillar_config::is_proxy_exempt_target`, like every other HTTP path: a literal loopback Gate (the only plain-HTTP form) is no longer sent, with its bearer token and every signing request, through `HTTP_PROXY`. GA-369 had moved the other paths onto that predicate and left this one. Other origins still follow `HTTPS_PROXY` and `NO_PROXY`.
+- A newly published provider generation is acknowledged to the Gate at once instead of at the next ten-second refresh. Readiness is tied to the generation the last acknowledgement covered, so every accepted provider-config change had denied signing, and answered `/ready` 503, for up to ten seconds.
+- `pillar_background_task_heartbeat_age_seconds{task="dvn_registry_ack"}` is new: it ages while the Gate cannot confirm this instance. `dvn_registry_refresh` keeps stamping every attempt, so on its own it read healthy while the Gate refused. Alert on `dvn_registry_ack` above about 15 seconds.
+- Documented in README.md and SECURITY.md: the Gate key, token and CA rotation order, the wire fixture to compare with Control, the refresh and readiness timing, that a policy refusal and a Gate failure are both HTTP 500, and that `sandbox` and `localnet` cannot start.
 
 ### Changed
 

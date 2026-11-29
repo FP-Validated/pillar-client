@@ -24,7 +24,7 @@ lint or run the default test suite.
 | --- | --- |
 | `crates/*/src` | Product code; workspace layout in `README.md` |
 | `crates/pillar-config/src/generated_*.rs` | Generated LayerZero tables (signing-critical addresses, endpoint ids, capability). Never hand-edited; provenance header in each file |
-| `crates/*/src/tests*`, `crates/*/tests` | Unit, integration and E2E tests: at `3edb5d23`, `cargo test --workspace` runs 954 and ignores 15 (sections 6 and 10) |
+| `crates/*/src/tests*`, `crates/*/tests` | Unit, integration and E2E tests: at `3edb5d23`, `cargo test --workspace` ran 954 and ignored 15 (sections 6 and 10); later releases added tests, so run it for the current count (`cargo test -p pillar-core -p pillar-runtime dvn` selects the DVN policy tests, section 26) |
 | `crates/*/tests/**/*.json`, `*.hex`, `*.body` | Fixtures: upstream-executed outputs, recorded public-chain RPC responses, official LayerZero vectors, synthetic inputs |
 | `crates/pillar-config/examples/provider-config/` | Example provider files on reserved `.example` hosts; no real endpoint or key |
 | `scripts/` | Table generators, parity emitters (`scripts/gasolina-parity/`), the CI integrity check and the acceptance-matrix builder |
@@ -78,8 +78,9 @@ Not defended in code: a compromised host or KMS principal, an operator who confi
 a quorum that one entity can satisfy (flagged at startup as
 `single-provider-trust-root`, warned on each refresh that changes those chains to a non-empty set, and
 counted in `pillar_provider_single_entity_chains`), a majority of colluding providers, and fleet-wide rate
-limiting (budgets are per process). `SECURITY.md` "Operator responsibilities" lists
-the controls left to the deployment.
+limiting by this process alone (its budgets are per process; fleet-wide message and asset-amount limits
+exist only through the mandatory DVN Control Gate, `SECURITY.md` "Mandatory DVN Control Gate").
+`SECURITY.md` "Operator responsibilities" lists the controls left to the deployment.
 
 ### Trust boundaries
 
@@ -94,6 +95,7 @@ the controls left to the deployment.
 | Extra-context service | External yes/no over HTTPS or Lambda; URL must be absolute and without userinfo, `https` on mainnet, and `https` or `http` to a literal loopback address elsewhere, checked at startup | `crates/pillar-config/src/lib.rs` (`validate_service_url`), `layerzero_runtime/validation_extra_context.rs` | Process refuses to start on a bad URL; a rejection or error stops the request before the builder and signer |
 | Canton sequencer / ledger | Sequencer reads verified against a configured committee when set; ledger read needs OAuth2 client credentials | `layerzero_runtime/canton_sequencer.rs`, `layerzero_runtime/canton_ledger.rs` | Refuse before any request without credentials; refuse on `sandbox`/`localnet` |
 | Validation → signer | Signer sees only the 32-byte digest built from validated data; key and address derivation per chain family | `crates/pillar-signer/src/**`, `crates/pillar-runtime/src/signer_runtime/assembly.rs` | Unsupported KMS provider fails clearly; secrets redacted in `Debug`; mnemonic seeds and derived keys held in `Zeroizing` buffers |
+| Signing permission → DVN Control Gate | An online, signed, intent-bound permit from Control precedes every signing effect; registry and permits verify against one pinned Ed25519 key | `crates/pillar-core/src/dvn.rs` (`EnvelopeVerifier`, `SigningAuthorization`), `crates/pillar-runtime/src/dvn.rs` (`DvnGateClient`), `crates/pillar-signer/src/effects.rs` (lease checked before the backend call) | Missing configuration, stale registry, bad signature, expired or superseded permit or a Gate error: no key is used and the caller gets HTTP 500; `sandbox`/`localnet` do not start |
 | Signer → audit store (optional) | Intent and result committed before a 200 when `PILLAR_AUDIT_ENABLED=true` | `crates/pillar-core/src/audit.rs`, `crates/pillar-runtime/src/audit.rs` | No 200 before result commit; unknown outcomes retained, never replayed |
 | Process → logs / metrics | Caller-controlled values bounded or omitted; labels from fixed allowlists | `crates/pillar-api/src/lib.rs`, `crates/pillar-metrics/src/**`, `startup_report.rs` | No secret or caller hash in terminal logs; no unbounded label cardinality |
 
@@ -106,12 +108,17 @@ the controls left to the deployment.
    name; every divergence from upstream is listed in `SECURITY.md`.
 4. No request reaches the signer before source resolution, validation (readiness,
    expiration, already-signed state, extra context) and call-data construction have
-   succeeded (`sign_request_v2`, `crates/pillar-core/src/lib.rs`; the v1 route
+   succeeded and the DVN Control Gate has issued a permit bound to that call data and
+   wallet scope (`sign_request_v2`, `crates/pillar-core/src/lib.rs`; the v1 route
    delegates to it). Malformed caller input is refused with 400 at the HTTP boundary.
    This is not a "no 5xx" property: some caller-chosen input still answers 500, as
    upstream does, for example an unavailable chain name, a missing `dvnAddress` on a
-   Solana or Stellar destination, or a read that misses provider quorum.
+   Solana or Stellar destination, a read that misses provider quorum, or a policy
+   refusal or Gate failure (the caller cannot tell those two apart).
 5. No secret reaches a log, metric, `Debug` output or error body.
+6. No signing effect starts on a permit that has expired (2,000 ms on the monotonic
+   clock, or its wall-clock expiry) or been superseded by a newer policy, safety epoch or
+   registry revision observed by this process.
 
 ### What a 5xx does and does not show
 
@@ -1060,3 +1067,61 @@ present; I-01 was already refused and needed no change. The fixes are PR #8
   READ send that does not currently exist on the network.
 - Rollback is a narrow revert of `c180bbb` followed by the same Deployment-only sync, back to
   `sha256:4c482d28ead3ecd752b4fc078aadf7a6e3a8c6c93215d84fbf59503117147d24`.
+
+## 26. DVN selective-signing policy and the Remediation Review releases — 2026-11-17 to 2026-11-26
+
+This section records what changed and what was and was not checked; it adds no live
+evidence. The behavior is in [README.md](README.md#mandatory-selective-signing-policy)
+and [SECURITY.md](SECURITY.md#mandatory-dvn-control-gate); version-specific entries are
+under "Unreleased" in [CHANGELOG.md](CHANGELOG.md).
+
+| PR | Merged (UTC) | Merge commit | Content | Hosted CI |
+| --- | --- | --- | --- | --- |
+| #18 | 2026-11-17 | `70ca9e1` | Mandatory online DVN Control Gate: signed registry enrollment, intent-bound permits of at most 2 s, and a fail-closed signing policy at every signing boundary (54 files against `36e1408`) | Run [44078225664](https://github.com/FP-Validated/pillar-client/actions/runs/44078225664) on the PR head `475d7d7`: 6/6 jobs |
+| #19 | 2026-11-24 | `1b058f2` | Release A: GA-347, GA-349, GA-360, GA-361, GA-364, GA-366, GA-369 and the `url` 2.5.9 lock update | Run [45321020048](https://github.com/FP-Validated/pillar-client/actions/runs/45321020048) on `1b058f2`: 6/6 jobs. The first PR run (45315207589, `63c6c70`) failed `cargo audit` on RUSTSEC-2026-0592 and was fixed by `db097fb` |
+| #20 | 2026-11-26 | `16589e2` | Release B/C: provider quorum, admission, READ and destination-validation hardening (GA-345, GA-346, GA-348, GA-359, GA-362, GA-363, GA-365, GA-367, GA-368, GA-370, GA-371) | Run [45728802612](https://github.com/FP-Validated/pillar-client/actions/runs/45728802612) on `16589e2`: 6/6 jobs |
+| #21 | 2026-11-26 | `d69c6d0` | `PILLAR_DVN_GATE_CA_FILE`: a private CA bundle for the Gate | Run [45741436673](https://github.com/FP-Validated/pillar-client/actions/runs/45741436673) on `d69c6d0`: 6/6 jobs |
+
+The 2026-11-17 change review of #18 (this repository at `70ca9e1`, `pillar-rpc` at its PR 19 head)
+reproduced five defects and two informational items. The cause of every one sits on the
+Control side (`pillar-rpc`: key-rotation reseal, worker initialisation without the API-only
+key, the uncertain-resume MFA recovery, the ingress selector, the unload guard, the metrics
+alert and a decimal schema bound). Its Client regression run was
+`cargo +1.98.1 test --locked -p pillar-core -p pillar-runtime dvn` (43 passed, 8 + 35).
+The fixes were delivered and verified in `pillar-rpc`, and the review changed nothing in
+this repository. Not covered by that review, and still not covered here: a real cloud KMS
+or per-chain signature, a fleet rollout, a mixed-version Client and Control, and Control's
+own restore and failover.
+
+### 2026-11-30 follow-up review of this section's subject
+
+Read-only review of the policy code and of #19 to #21, with these results:
+
+- The Gate client built its HTTP client without the proxy rule GA-369 had applied to every
+  other HTTP path, so a loopback Gate was reachable through `HTTP_PROXY` with its token and
+  signing requests. Fixed; `gate_traffic_to_a_local_origin_never_reaches_an_environment_proxy`
+  fails without the fix.
+- Readiness was tied to the provider generation the last acknowledgement covered, but the
+  acknowledgement only followed the ten-second period, so each accepted provider-config
+  change denied signing for up to that long. Fixed;
+  `a_published_provider_generation_is_acknowledged_before_the_period_ends` fails without the fix.
+- The refresh loop, rollback and conflict refusal, 204 handling, readiness after a failed
+  refresh, wrong-environment registries and the CA bundle path had no test, and no
+  authorize-level test used an asset binding, so the OFT decode, the recipient width
+  check and the sender-evidence binding ran only in production. Tests added in
+  `dvn_gate_tests.rs`, `dvn/tests.rs` and `dvn_http_tests.rs`.
+- The Gate had no metric of its own: `dvn_registry_refresh` stamped even when refresh failed.
+  `dvn_registry_ack` now ages while the Gate cannot confirm the instance.
+- Documentation gaps closed: key, token and CA rotation order, the Control wire fixture to
+  compare, refresh and readiness timing, `sandbox`/`localnet` cannot start, a required
+  environment-variable contract change (CHANGELOG "Breaking").
+
+Checks run for these changes, on Rust 1.98.1 at the branch described in the pull request:
+`cargo test --locked -p pillar-core -p pillar-runtime dvn` (8 + 43 passed), the full
+`pillar-core` and `pillar-runtime` suites (832 passed and 15 ignored in `pillar-runtime`),
+`cargo fmt --all --check` and `cargo clippy --workspace --all-targets` with
+`RUSTFLAGS="-D warnings"`.
+The proxy test stands in for `HTTP_PROXY` with an explicit hostile proxy and the CA test
+only parses a bundle: no TLS handshake against a private CA, no live Gate and no KMS was
+exercised. A policy refusal and a Gate failure both remain HTTP 500, which is a decision for
+the maintainers; see "Gate transport, timing and outcomes" in `SECURITY.md`.

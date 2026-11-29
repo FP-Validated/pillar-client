@@ -363,6 +363,48 @@ authenticate a trust domain, not a Kubernetes Pod UID. Control availability is n
 part of signing availability; there is no offline-allow mode. Provision Control,
 credentials, trusted keys and a reviewed policy before replacing a live Client.
 
+### Gate transport, timing and outcomes
+
+The Gate client sends its bearer token only to the configured origin: redirects are
+refused, each request has a five-second total deadline, and a response over 2 MiB is
+refused. A literal loopback origin (the only plain-HTTP form) and `localhost` are
+never sent through an environment proxy, the same rule every other HTTP path uses;
+any other origin follows `HTTPS_PROXY` and `NO_PROXY`, so a proxy between a Client
+and Control sees the Gate's destination and traffic volume (not the TLS content).
+`PILLAR_DVN_GATE_CA_FILE` replaces the public roots for the Gate only. `sandbox` and
+`localnet` are not accepted environments: the Gate check fails at startup.
+
+A Client that cannot reach the Gate, or finds no registry revision, does not start.
+While running, the registry is re-read and acknowledged every 10 seconds and at once
+after an accepted provider-config change. A failed refresh ends readiness
+immediately and revokes issued permits; an acknowledgement older than 25 seconds ends
+it too. A permit is valid for at most 2,000 ms on the Client's monotonic clock and
+its wall-clock expiry, and may be issued up to 250 ms ahead of the Client's clock.
+
+A policy refusal, an unreachable Gate, a stale registry, an invalid or expired
+permit and a superseded permit all reach the caller as the same HTTP 500; the reason
+Control gave is deliberately not logged, because it can carry policy facts. Tell them
+apart with `/ready` (503 while the Gate cannot be confirmed) and
+`pillar_background_task_heartbeat_age_seconds{task="dvn_registry_ack"}`.
+
+### Rotating the Gate key, token and CA
+
+The Client trusts exactly one registry/permit key, `PILLAR_DVN_GATE_KEY_ID` with
+`PILLAR_DVN_GATE_PUBLIC_KEY`. Rotating it opens a window in which signing is denied
+by design: a Client pinned to the old key refuses everything Control signs with the
+new one, and the reverse. The order recorded by the 2026-11-17 change review (F-01)
+is: roll the new signing key to every Control instance, publish the same policy
+again through Control so that the registry and the policy are resealed under it,
+then roll the new key ID and public key to every Client. Control's own deployment
+guide is authoritative for its steps. An unchanged registry revision is **not**
+evidence that the Client rollout finished, because a content-identical reseal keeps
+the revision and digest: check `/ready` on every Pod.
+
+`PILLAR_DVN_GATE_TOKEN` and the CA bundle are read once at startup, so a rotation
+takes a restart; Pods authenticate independently, so a rolling restart keeps the
+others signing. When the Gate's server certificate changes issuer, put the old and
+the new CA in the bundle for the overlap.
+
 ## Durable signing audit (default disabled)
 
 `PILLAR_AUDIT_ENABLED=false` is the default. Enabling it preserves synchronous
