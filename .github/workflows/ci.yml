@@ -189,6 +189,24 @@ jobs:
           printf '{"actualExitStatus":%s,"missingConfigMessageObserved":%s,"stepPassed":%s}\n' \
             "$status" "$message_observed" "$step_passed" > "$out/container-preflight-result.json"
           test "$step_passed" = true
+      - name: Refuse to start without the DVN Gate settings
+        # The step above only shows that some setting is required. Every other setting is valid
+        # here, so the refusal can only be the missing Gate configuration.
+        run: |
+          out="$RUNNER_TEMP/pillar-image-artifact"
+          set +e
+          docker run --rm \
+            -e LAYERZERO_ENVIRONMENT=mainnet \
+            -e PROVIDER_CONFIG_TYPE=LOCAL \
+            -e SIGNER_TYPE=LOCAL_MNEMONIC \
+            -e PILLAR_API_AUTH_TOKENS="$(openssl rand -hex 24)" \
+            pillar-client:ci > "$out/container-gate-preflight.log" 2>&1
+          status=$?
+          set -e
+          cat "$out/container-gate-preflight.log"
+          test "$status" -ne 0
+          grep -q "PILLAR_DVN_GATE_URL is required for mandatory DVN authorization" \
+            "$out/container-gate-preflight.log"
       - name: Attest the saved image tar
         # Fork pull requests get no OIDC token; pushes to main and v* tags are what ship.
         if: github.event_name == 'push'
