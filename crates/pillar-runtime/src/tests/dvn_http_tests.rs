@@ -325,6 +325,31 @@ fn http_app_with(
     destination: String,
     signer: Arc<dyn SignerGetter>,
 ) -> axum::Router {
+    signing_router(policy, resolver, destination, signer, false)
+}
+/// The router an operator exposes to LayerZero: `PILLAR_PUBLIC_SIGN_ROUTES=true` with the bearer
+/// requirement left on for every other route.
+fn public_http_app(
+    policy: Arc<DvnGateClient>,
+    event: LzSentEvent,
+    signer: Arc<dyn SignerGetter>,
+) -> axum::Router {
+    let destination = event.lz_message_id.pathway_id.dst_chain_name.clone();
+    signing_router(
+        policy,
+        Arc::new(PacketResolver(event)),
+        destination,
+        signer,
+        true,
+    )
+}
+fn signing_router(
+    policy: Arc<DvnGateClient>,
+    resolver: Arc<dyn SentEventResolver>,
+    destination: String,
+    signer: Arc<dyn SignerGetter>,
+    public_sign_routes: bool,
+) -> axum::Router {
     let app = PillarApp {
         available_chain_names: Arc::new(vec!["ethereum".into(), "bsc".into(), "solana".into()]),
         wallets_by_chain_name: HashMap::from([(
@@ -359,6 +384,8 @@ fn http_app_with(
         stage_observer: Arc::new(pillar_core::NoopSignStageObserver),
         debug_mode: false,
     };
+    // The public router keeps the bearer requirement on, as a deployment does: only the two
+    // signing routes are open.
     pillar_api::router(
         CoreApiApp::new(
             app,
@@ -367,7 +394,8 @@ fn http_app_with(
             ProviderHealthSnapshot::new(),
             json!({}),
         )
-        .with_api_auth_enabled(false),
+        .with_public_sign_routes(public_sign_routes)
+        .with_api_auth_enabled(public_sign_routes),
         "test",
     )
 }
@@ -995,6 +1023,64 @@ async fn dvn_refusals_name_their_stage_in_the_body_and_are_counted_by_outcome() 
         metrics.contains("pillar_dvn_authorizations_total{outcome=\"allow\"} 1\n"),
         "{metrics}"
     );
+}
+
+/// On a public signing route an anonymous caller may learn that Control refused, which is the
+/// caller's to act on, but not which internal stage failed: a revoked token, a key mismatch and a
+/// Control outage are one message. The counter still tells an operator which it was.
+#[tokio::test]
+async fn a_public_signing_route_answers_only_policy_denial_apart_from_an_unavailable_gate() {
+    for (reply, message, outcome) in [
+        (Reply::Deny, "DVN signing denied by policy", "deny"),
+        (
+            Reply::GateError,
+            "DVN authorization unavailable",
+            "gate_error",
+        ),
+        (
+            Reply::BadSignature,
+            "DVN authorization unavailable",
+            "invalid_permit",
+        ),
+        (
+            Reply::Expired,
+            "DVN authorization unavailable",
+            "invalid_permit",
+        ),
+        (
+            Reply::RequestMismatch,
+            "DVN authorization unavailable",
+            "invalid_permit",
+        ),
+    ] {
+        for legacy in [false, true] {
+            let (gate, state, _server) = gate(reply).await;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let event = packet("ethereum", false);
+            let (status, body) = post_sign(
+                public_http_app(gate, event.clone(), Arc::new(CountSigner(calls.clone()))),
+                &event,
+                legacy,
+                false,
+            )
+            .await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{outcome}");
+            assert_eq!(body["statusCode"], 500);
+            assert_eq!(body["body"], message, "{outcome} legacy={legacy}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            let metrics = state
+                .metrics
+                .lock()
+                .await
+                .render_prometheus("mainnet", "test");
+            assert!(
+                metrics.contains(&format!(
+                    "pillar_dvn_authorizations_total{{outcome=\"{outcome}\"}} 1\n"
+                )),
+                "{outcome}: {metrics}"
+            );
+        }
+    }
 }
 
 #[derive(Clone)]

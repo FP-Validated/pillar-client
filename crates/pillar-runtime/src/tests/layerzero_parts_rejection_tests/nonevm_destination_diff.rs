@@ -427,6 +427,7 @@ fn core_error_status(error: &AppCoreError) -> u16 {
     match error {
         AppCoreError::BadRequest(_) | AppCoreError::UnresolvableCommand(_) => 400,
         AppCoreError::Internal(_) => 500,
+        AppCoreError::Policy { .. } => panic!("unexpected policy refusal in differential fixture"),
         AppCoreError::Admission(_) => panic!("unexpected admission error in differential fixture"),
     }
 }

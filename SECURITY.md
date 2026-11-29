@@ -399,8 +399,14 @@ message that names the stage: `DVN signing denied by policy`, `DVN registry is n
 acknowledged or is stale`, `DVN Gate HTTP error <status>`, `DVN authorization
 unavailable (timeout|connect|request)`, `Invalid DVN signature`, `DVN permit binding,
 revision or lifetime mismatch`, and so on. On a public signing route
-(`PILLAR_PUBLIC_SIGN_ROUTES=true`) every caller sees that message, so a caller can
-tell a policy refusal from a Gate outage, a stale registry or a key mismatch. Control's
+(`PILLAR_PUBLIC_SIGN_ROUTES=true`) the caller is anyone who can reach the port, so only
+a policy refusal keeps its message: every other refusal (stale registry, Gate failure
+or rejected token, a permit whose signature or binding does not verify, a request the
+policy could not build from the packet) reads `DVN authorization unavailable`. A caller can still tell
+"Control said no" from "try again later", but not a revoked token, a key mismatch or
+a Control outage from one another. With the switch off every caller has presented a
+bearer token and sees the stage; `PILLAR_API_AUTH_ENABLED=false` alone does not change
+the body, since it is for callers an edge already restricts. Control's
 own reason for a refusal is neither returned nor logged, because it can carry policy
 facts. Operators have `pillar_dvn_authorizations_total{outcome}` (`allow`, `deny`,
 `not_ready`, `facts`, `gate_error`, `invalid_permit`, all rendered from startup) and a

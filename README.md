@@ -435,6 +435,14 @@ routes and nothing else: `/signer-info`, `/provider-health/report` and
 startup report prints `sign_routes:` on every boot, so an instance cannot end up
 serving signatures without a credential unobserved.
 
+A DVN policy refusal on the signing routes is HTTP 500. With
+`PILLAR_PUBLIC_SIGN_ROUTES=true` its body is `DVN signing denied by policy` when the
+Control Gate said no and `DVN authorization unavailable` for every other policy
+refusal, so an anonymous caller does not learn which internal stage failed; operators
+keep the stage in `pillar_dvn_authorizations_total{outcome}` and the log. With the
+switch off, callers hold a token and read the stage (SECURITY.md, "Gate transport,
+timing and outcomes").
+
 `PILLAR_API_AUTH_ENABLED=false` drops it from every route and makes the tokens
 optional. Use it only where callers are already restricted before the port —
 the mainnet deployment gates them with an ingress source-IP allowlist, which a
