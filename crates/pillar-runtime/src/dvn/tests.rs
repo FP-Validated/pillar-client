@@ -459,3 +459,66 @@ fn trims_the_whitespace_a_mounted_secret_or_file_leaves_on_gate_settings() {
     assert!(reqwest::header::HeaderValue::from_str(&format!("Bearer {}", config.token)).is_ok());
     assert!(reqwest::header::HeaderValue::from_str("Bearer secret\n").is_err());
 }
+
+/// The Gate roster is derived from `LAYERZERO_AVAILABLE_CHAIN_NAMES`. A name the derivation
+/// cannot bind (no EndpointV2 id, two ids, no native address format) fails the whole process at
+/// startup, so every chain the catalog can serve must bind.
+#[test]
+fn every_chain_a_deployment_can_serve_has_a_gate_binding() {
+    for environment in [Environment::Mainnet, Environment::Testnet] {
+        let names = pillar_config::layerzero_available_chain_names(environment.as_str()).unwrap();
+        assert!(!names.is_empty());
+        let unbound = names
+            .iter()
+            .filter(|name| runtime_bindings(environment, std::slice::from_ref(name)).is_err())
+            .collect::<Vec<_>>();
+        assert!(unbound.is_empty(), "{environment:?}: {unbound:?}");
+        let all = runtime_bindings(environment, &names).unwrap();
+        assert_eq!(all.len(), names.len());
+        let eids = all.iter().map(|chain| chain.eid).collect::<HashSet<_>>();
+        assert_eq!(eids.len(), names.len(), "{environment:?}: duplicate eid");
+    }
+}
+
+#[test]
+fn every_authorization_outcome_is_a_label_of_the_counter() {
+    let outcomes = [
+        Outcome::Allow,
+        Outcome::Deny,
+        Outcome::NotReady,
+        Outcome::Facts,
+        Outcome::GateError,
+        Outcome::InvalidPermit,
+    ];
+    assert_eq!(
+        outcomes.map(Outcome::as_str).as_slice(),
+        pillar_metrics::DVN_AUTHORIZATION_OUTCOMES
+    );
+}
+
+/// Startup is the first place an operator learns the Gate is wrong, so the error names the stage
+/// (a connection that was refused, not a timeout or a rejected token) and still carries neither
+/// the address nor the credential.
+#[tokio::test]
+async fn startup_names_how_the_gate_was_unreachable_without_naming_the_gate_or_the_token() {
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut vars = gate_vars(&format!("http://{closed}/"));
+    vars.insert("LAYERZERO_ENVIRONMENT".into(), "mainnet".into());
+    let providers = ProviderSnapshotHandle::new(indexmap::IndexMap::new(), vec!["ethereum".into()]);
+    let error = DvnGateClient::connect(DvnGateConfig::from_env(&vars).unwrap(), providers, None)
+        .await
+        .err()
+        .expect("nothing listens there");
+    assert!(
+        error.contains("registration unavailable (connect)"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("127.0.0.1") && !error.contains("secret"),
+        "{error}"
+    );
+}

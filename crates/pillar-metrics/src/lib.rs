@@ -24,6 +24,23 @@ const MAX_DEFERRED_STAGE_RECORDS: usize = 4096;
 static DEFERRED_STAGE_RECORDS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// The closed label set of `pillar_dvn_authorizations_total`, in the order the policy gate
+/// reaches them: the request was permitted, refused by policy, held back because the registry is
+/// not acknowledged, could not be turned into an authorization request, failed at the Gate
+/// (transport, HTTP status or response), or came back with a permit that did not verify.
+pub const DVN_AUTHORIZATION_OUTCOMES: &[&str] = &[
+    "allow",
+    "deny",
+    "not_ready",
+    "facts",
+    "gate_error",
+    "invalid_permit",
+];
+
+fn dvn_outcome_labels(outcome: &str) -> IndexMap<String, String> {
+    IndexMap::from([("outcome".to_string(), outcome.to_string())])
+}
+
 pub struct PillarMetrics {
     http_requests_total: CounterMetric,
     provider_single_entity_chains: GaugeMetric,
@@ -36,6 +53,7 @@ pub struct PillarMetrics {
     provider_config_age_seconds: DerivedAgeGauge,
     background_task_heartbeat_age_seconds: DerivedAgeGauge,
     signer_errors_total: CounterMetric,
+    dvn_authorizations_total: CounterMetric,
     provider_request_errors_total: CounterMetric,
     http_accounting: http_accounting::HttpAccounting,
     execution: Option<Arc<pillar_core::execution::ExecutionResources>>,
@@ -151,6 +169,10 @@ impl PillarMetrics {
                 "pillar_signer_errors_total",
                 "Signer failures recorded by backend in Pillar.",
             ),
+            dvn_authorizations_total: CounterMetric::new(
+                "pillar_dvn_authorizations_total",
+                "DVN Control Gate authorization outcomes in Pillar; every signing request that reaches the policy gate counts once.",
+            ),
             provider_request_errors_total: CounterMetric::new(
                 "pillar_provider_request_errors_total",
                 // Names what it counts rather than implying every provider
@@ -263,6 +285,26 @@ impl PillarMetrics {
         );
     }
 
+    /// Renders every outcome at zero from the start, so `increase()` and `rate()` see the first
+    /// refusal of a series that did not exist before it. Called only when a Gate is configured.
+    pub fn seed_dvn_authorizations(&mut self) {
+        for outcome in DVN_AUTHORIZATION_OUTCOMES {
+            self.dvn_authorizations_total
+                .inc(dvn_outcome_labels(outcome), 0.0);
+        }
+    }
+
+    /// `outcome` is one of [`DVN_AUTHORIZATION_OUTCOMES`]; an unknown value is recorded as
+    /// `other` so the label set stays closed.
+    pub fn record_dvn_authorization(&mut self, outcome: &str) {
+        let outcome = DVN_AUTHORIZATION_OUTCOMES
+            .iter()
+            .find(|known| **known == outcome)
+            .unwrap_or(&"other");
+        self.dvn_authorizations_total
+            .inc(dvn_outcome_labels(outcome), 1.0);
+    }
+
     pub fn record_provider_request_error(&mut self, chain: &str, kind: &str) {
         self.provider_request_errors_total.inc(
             IndexMap::from([
@@ -362,6 +404,7 @@ impl PillarMetrics {
         lines.extend(self.provider_config_age_seconds.render());
         lines.extend(self.background_task_heartbeat_age_seconds.render());
         lines.extend(self.signer_errors_total.render());
+        lines.extend(self.dvn_authorizations_total.render());
         lines.push("# HELP pillar_signer_late_failures_total Backend signing failures that completed after their caller had gone.".into());
         lines.push("# TYPE pillar_signer_late_failures_total counter".into());
         lines.push(format!(
@@ -417,5 +460,38 @@ mod tests {
         assert!(text.contains(
             "pillar_provider_request_errors_total{chain=\"ethereum\",kind=\"timeout\"} 1"
         ));
+    }
+
+    #[test]
+    fn dvn_authorization_outcomes_render_at_zero_once_seeded_and_keep_a_closed_label_set() {
+        let mut metrics = PillarMetrics::new();
+        // Without a Gate there is nothing to count: only the family header renders.
+        let text = metrics.render_prometheus("mainnet", "test-version");
+        assert!(text.contains("# TYPE pillar_dvn_authorizations_total counter"));
+        assert!(!text.contains("pillar_dvn_authorizations_total{"));
+
+        metrics.seed_dvn_authorizations();
+        metrics.record_dvn_authorization("deny");
+        metrics.record_dvn_authorization("deny");
+        metrics.record_dvn_authorization("invalid_permit");
+        metrics.record_dvn_authorization("a caller-chosen value");
+        let text = metrics.render_prometheus("mainnet", "test-version");
+        for (outcome, count) in [
+            ("allow", 0),
+            ("deny", 2),
+            ("not_ready", 0),
+            ("facts", 0),
+            ("gate_error", 0),
+            ("invalid_permit", 1),
+            ("other", 1),
+        ] {
+            assert!(
+                text.contains(&format!(
+                    "pillar_dvn_authorizations_total{{outcome=\"{outcome}\"}} {count}\n"
+                )),
+                "{outcome}"
+            );
+        }
+        assert!(!text.contains("caller-chosen"));
     }
 }

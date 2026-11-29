@@ -92,6 +92,7 @@ where
                 crate::dvn::DvnGateClient::connect(
                     crate::dvn::DvnGateConfig::from_env(&vars)?,
                     providers.clone(),
+                    Some(metrics.clone()),
                 )
                 .await?,
             )

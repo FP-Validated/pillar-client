@@ -8,6 +8,7 @@ use pillar_core::dvn::{
     SigningScope, Subject, VerifiedEnvelope, MAX_ENVELOPE_BYTES, REGISTRY_SCHEMA,
 };
 use pillar_core::{AppCoreError, LzSentEvent, SentEventResolver, SigningContext};
+use pillar_metrics::PillarMetrics;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 use std::{
@@ -15,7 +16,7 @@ use std::{
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 /// How often the registry is re-read and re-acknowledged while the process runs.
 const REFRESH_PERIOD: Duration = Duration::from_secs(10);
@@ -153,12 +154,14 @@ pub(crate) struct DvnGateClient {
     providers: ProviderSnapshotHandle,
     state: RwLock<Option<Arc<AppliedRegistry>>>,
     fence: Arc<pillar_core::dvn::RevisionFence>,
+    metrics: Option<Arc<Mutex<PillarMetrics>>>,
 }
 
 impl DvnGateClient {
     pub(crate) async fn connect(
         config: DvnGateConfig,
         providers: ProviderSnapshotHandle,
+        metrics: Option<Arc<Mutex<PillarMetrics>>>,
     ) -> Result<Arc<Self>, String> {
         // Kernel-generated randomness, not a pod name, timestamp or restart counter.
         let mut random = [0_u8; 32];
@@ -169,6 +172,9 @@ impl DvnGateClient {
         )
         .map_err(|_| "Cannot initialize DVN boot identity".to_string())?;
         let client = config.transport()?;
+        if let Some(metrics) = &metrics {
+            metrics.lock().await.seed_dvn_authorizations();
+        }
         let gate = Arc::new(Self {
             config,
             client,
@@ -176,6 +182,7 @@ impl DvnGateClient {
             providers,
             state: RwLock::new(None),
             fence: Arc::new(pillar_core::dvn::RevisionFence::default()),
+            metrics,
         });
         let (chains, _) = gate.roster().map_err(|error| error.to_string())?;
         gate.register(0, "", &chains)
@@ -230,9 +237,17 @@ impl DvnGateClient {
             .json(&body)
             .send()
             .await
-            .map_err(|_| policy_error("DVN instance registration unavailable"))?;
+            .map_err(|error| {
+                policy_error(&format!(
+                    "DVN instance registration unavailable ({})",
+                    transport_class(&error)
+                ))
+            })?;
         if !response.status().is_success() {
-            return Err(policy_error("DVN instance registration refused"));
+            return Err(policy_error(&format!(
+                "DVN instance registration refused (HTTP {})",
+                response.status().as_u16()
+            )));
         }
         Ok(())
     }
@@ -252,7 +267,12 @@ impl DvnGateClient {
             .bearer_auth(&self.config.token)
             .send()
             .await
-            .map_err(|_| policy_error("DVN registry unavailable"))?;
+            .map_err(|error| {
+                policy_error(&format!(
+                    "DVN registry unavailable ({})",
+                    transport_class(&error)
+                ))
+            })?;
         let (snapshot, digest, packet_chain_names) =
             if response.status() == reqwest::StatusCode::NO_CONTENT {
                 let previous = current
@@ -362,15 +382,22 @@ impl DvnGateClient {
             last_attempt = Instant::now();
             attempted_generation = generation;
             heartbeat();
-            if self.refresh().await.is_ok() {
-                acknowledged();
-            } else {
-                self.fence.registry_revision.store(0, Ordering::Release);
-                // Do not log tokens, policy facts, addresses, or transport response bodies.
-                tracing::warn!("DVN registry refresh or ACK failed; signing remains fail-closed");
-                if let Some(state) = self.state.write().await.as_mut() {
-                    // Preserve the monotonic revision/digest for the next fetch, but revoke readiness.
-                    Arc::make_mut(state).acknowledged_at = Instant::now() - READY_WINDOW;
+            match self.refresh().await {
+                Ok(()) => acknowledged(),
+                Err(error) => {
+                    self.fence.registry_revision.store(0, Ordering::Release);
+                    // Every error on this path is a fixed string chosen in this file (a stage,
+                    // and at most an HTTP status or a transport class), never a token, policy
+                    // fact, address or response body, so the reason is safe to log and is what
+                    // tells a revoked token from an unreachable Control.
+                    tracing::warn!(
+                        reason = %error,
+                        "DVN registry refresh or ACK failed; signing remains fail-closed"
+                    );
+                    if let Some(state) = self.state.write().await.as_mut() {
+                        // Preserve the monotonic revision/digest for the next fetch, but revoke readiness.
+                        Arc::make_mut(state).acknowledged_at = Instant::now() - READY_WINDOW;
+                    }
                 }
             }
         }
@@ -389,24 +416,62 @@ impl Clone for AppliedRegistry {
     }
 }
 
-#[async_trait]
-impl SigningPolicy for DvnGateClient {
-    async fn authorize(
+/// How one authorization ended. The strings are the label values of
+/// `pillar_dvn_authorizations_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Allow,
+    Deny,
+    NotReady,
+    Facts,
+    GateError,
+    InvalidPermit,
+}
+
+impl Outcome {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+            Self::NotReady => "not_ready",
+            Self::Facts => "facts",
+            Self::GateError => "gate_error",
+            Self::InvalidPermit => "invalid_permit",
+        }
+    }
+}
+
+struct Refusal {
+    outcome: Outcome,
+    error: AppCoreError,
+}
+
+fn refused(outcome: Outcome) -> impl FnOnce(AppCoreError) -> Refusal {
+    move |error| Refusal { outcome, error }
+}
+
+/// The stage of a failed Gate request, without the URL or any text the peer supplied.
+fn transport_class(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else {
+        "request"
+    }
+}
+
+impl DvnGateClient {
+    /// The facts the Gate decides on: the verified packet, the registry's asset binding and, for
+    /// an OFT binding, the decoded amount and recipient and the receipt-verified sender.
+    async fn build_request(
         &self,
         envelope: &VerifiedEnvelope<'_>,
         resolver: &dyn SentEventResolver,
         hash_call_data: &str,
-        scopes: Vec<SigningScope>,
-    ) -> Result<SigningAuthorization, AppCoreError> {
-        if !self.ready().await {
-            return Err(policy_error("DVN registry is not acknowledged or is stale"));
-        }
-        let state = self
-            .state
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| policy_error("DVN registry missing"))?;
+        scopes: &[SigningScope],
+        state: &AppliedRegistry,
+    ) -> Result<AuthorizeRequest, AppCoreError> {
         let mut subject =
             subject_from_verified(envelope, &state.snapshot, &state.packet_chain_names)?;
         if let Some(binding) = state.snapshot.asset_bindings.iter().find(|binding| {
@@ -448,34 +513,75 @@ impl SigningPolicy for DvnGateClient {
                 }
             }
         }
-        let request = AuthorizeRequest {
+        Ok(AuthorizeRequest {
             instance_id: self.config.instance_id.clone(),
             boot_id: self.boot_id.clone(),
             registry_revision: state.snapshot.revision,
             subject,
-            intent_digest: intent_digest(hash_call_data, &scopes)?,
+            intent_digest: intent_digest(hash_call_data, scopes)?,
             wallet_names: scopes
                 .iter()
                 .map(|scope| scope.wallet_name.clone())
                 .collect(),
+        })
+    }
+
+    async fn decide(
+        &self,
+        envelope: &VerifiedEnvelope<'_>,
+        resolver: &dyn SentEventResolver,
+        hash_call_data: &str,
+        scopes: Vec<SigningScope>,
+    ) -> Result<SigningAuthorization, Refusal> {
+        let not_ready = |message: &str| Refusal {
+            outcome: Outcome::NotReady,
+            error: policy_error(message),
         };
-        let raw_request = bytes::Bytes::from(
-            serde_json::to_vec(&request)
-                .map_err(|_| policy_error("DVN request encoding failed"))?,
-        );
+        if !self.ready().await {
+            return Err(not_ready("DVN registry is not acknowledged or is stale"));
+        }
+        let state = self
+            .state
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| not_ready("DVN registry missing"))?;
+        let request = self
+            .build_request(envelope, resolver, hash_call_data, &scopes, &state)
+            .await
+            .map_err(refused(Outcome::Facts))?;
+        let raw_request =
+            bytes::Bytes::from(serde_json::to_vec(&request).map_err(|_| Refusal {
+                outcome: Outcome::Facts,
+                error: policy_error("DVN request encoding failed"),
+            })?);
         // Send exactly these bytes; never reserialize the request after hashing it.
         let response = self
             .client
-            .post(self.endpoint("/internal/v1/dvn/authorize")?)
+            .post(
+                self.endpoint("/internal/v1/dvn/authorize")
+                    .map_err(refused(Outcome::GateError))?,
+            )
             .bearer_auth(&self.config.token)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(raw_request.clone())
             .send()
             .await
-            .map_err(|_| policy_error("DVN authorization unavailable"))?;
-        let response: AuthorizeResponse = response_json(response).await?;
+            .map_err(|error| Refusal {
+                outcome: Outcome::GateError,
+                error: policy_error(&format!(
+                    "DVN authorization unavailable ({})",
+                    transport_class(&error)
+                )),
+            })?;
+        let response: AuthorizeResponse = response_json(response)
+            .await
+            .map_err(refused(Outcome::GateError))?;
         let AuthorizeResponse::Allow { permit } = response else {
-            return Err(policy_error("DVN signing denied by policy"));
+            return Err(Refusal {
+                outcome: Outcome::Deny,
+                error: policy_error("DVN signing denied by policy"),
+            });
         };
         if !self.ready().await
             || self.state.read().await.as_ref().is_none_or(|current| {
@@ -483,21 +589,27 @@ impl SigningPolicy for DvnGateClient {
                     || current.digest != state.digest
             })
         {
-            return Err(policy_error("DVN registry changed during authorization"));
+            return Err(not_ready("DVN registry changed during authorization"));
         }
-        let (authorization, permit) = self.config.verifier.authorize(
-            &permit,
-            &PermitExpectation {
-                request: &request,
-                raw_request: &raw_request,
-                workload_id: &self.config.workload_id,
-                minimum_policy_revision: self.fence.policy_revision.load(Ordering::Acquire),
-                minimum_safety_epoch: self.fence.safety_epoch.load(Ordering::Acquire),
-            },
-            hash_call_data,
-            scopes,
-            now_ms()?,
-        )?;
+        let invalid = refused(Outcome::InvalidPermit);
+        let now = now_ms().map_err(refused(Outcome::InvalidPermit))?;
+        let (authorization, permit) = self
+            .config
+            .verifier
+            .authorize(
+                &permit,
+                &PermitExpectation {
+                    request: &request,
+                    raw_request: &raw_request,
+                    workload_id: &self.config.workload_id,
+                    minimum_policy_revision: self.fence.policy_revision.load(Ordering::Acquire),
+                    minimum_safety_epoch: self.fence.safety_epoch.load(Ordering::Acquire),
+                },
+                hash_call_data,
+                scopes,
+                now,
+            )
+            .map_err(invalid)?;
         self.fence
             .policy_revision
             .fetch_max(permit.policy_revision, Ordering::AcqRel);
@@ -507,7 +619,10 @@ impl SigningPolicy for DvnGateClient {
         if permit.policy_revision < self.fence.policy_revision.load(Ordering::Acquire)
             || permit.safety_epoch < self.fence.safety_epoch.load(Ordering::Acquire)
         {
-            return Err(policy_error("DVN permit superseded during authorization"));
+            return Err(Refusal {
+                outcome: Outcome::InvalidPermit,
+                error: policy_error("DVN permit superseded during authorization"),
+            });
         }
         Ok(authorization.with_revision_fence(
             self.fence.clone(),
@@ -516,13 +631,73 @@ impl SigningPolicy for DvnGateClient {
             state.snapshot.revision,
         ))
     }
+
+    async fn observe(&self, outcome: Outcome, error: Option<&AppCoreError>) {
+        match (outcome, error) {
+            (Outcome::Allow, _) => {}
+            (Outcome::Deny, _) => {
+                tracing::info!(outcome = outcome.as_str(), "DVN signing refused by policy");
+            }
+            // The request could not be built from the verified packet: that error can carry
+            // provider text, so only the class is logged.
+            (Outcome::Facts, _) => {
+                tracing::warn!(
+                    outcome = outcome.as_str(),
+                    "DVN authorization request could not be built"
+                );
+            }
+            // Every remaining error is a fixed string from this file (see `run_refresh`).
+            (_, Some(error)) => {
+                tracing::warn!(
+                    outcome = outcome.as_str(),
+                    reason = %error,
+                    "DVN authorization failed; the signing request is refused"
+                );
+            }
+            (_, None) => {}
+        }
+        if let Some(metrics) = &self.metrics {
+            metrics
+                .lock()
+                .await
+                .record_dvn_authorization(outcome.as_str());
+        }
+    }
+}
+
+#[async_trait]
+impl SigningPolicy for DvnGateClient {
+    async fn authorize(
+        &self,
+        envelope: &VerifiedEnvelope<'_>,
+        resolver: &dyn SentEventResolver,
+        hash_call_data: &str,
+        scopes: Vec<SigningScope>,
+    ) -> Result<SigningAuthorization, AppCoreError> {
+        match self
+            .decide(envelope, resolver, hash_call_data, scopes)
+            .await
+        {
+            Ok(authorization) => {
+                self.observe(Outcome::Allow, None).await;
+                Ok(authorization)
+            }
+            Err(Refusal { outcome, error }) => {
+                self.observe(outcome, Some(&error)).await;
+                Err(error)
+            }
+        }
+    }
 }
 
 async fn response_json<T: serde::de::DeserializeOwned>(
     mut response: reqwest::Response,
 ) -> Result<T, AppCoreError> {
     if !response.status().is_success() {
-        return Err(policy_error("DVN Gate HTTP error"));
+        return Err(policy_error(&format!(
+            "DVN Gate HTTP error {}",
+            response.status().as_u16()
+        )));
     }
     if response
         .content_length()

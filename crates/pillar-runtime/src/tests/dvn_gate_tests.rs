@@ -178,7 +178,9 @@ where
 async fn refresh_applies_newer_revisions_and_refuses_rollback_and_conflicts() {
     let (fixture, config, providers, _server) =
         serve(envelope(&snapshot(Environment::Mainnet, 2))).await;
-    let gate = DvnGateClient::connect(config, providers).await.unwrap();
+    let gate = DvnGateClient::connect(config, providers, None)
+        .await
+        .unwrap();
 
     // No newer registry: the applied one is kept and acknowledged again.
     fixture.reply_with(RegistryReply::NoContent);
@@ -216,7 +218,7 @@ async fn refresh_applies_newer_revisions_and_refuses_rollback_and_conflicts() {
 #[tokio::test]
 async fn a_gate_with_no_registry_or_one_for_another_environment_does_not_start() {
     let (_fixture, config, providers, _server) = serve(RegistryReply::NoContent).await;
-    let error = DvnGateClient::connect(config, providers)
+    let error = DvnGateClient::connect(config, providers, None)
         .await
         .err()
         .unwrap();
@@ -224,7 +226,7 @@ async fn a_gate_with_no_registry_or_one_for_another_environment_does_not_start()
 
     let (_fixture, config, providers, _server) =
         serve(envelope(&snapshot(Environment::Testnet, 1))).await;
-    let error = DvnGateClient::connect(config, providers)
+    let error = DvnGateClient::connect(config, providers, None)
         .await
         .err()
         .unwrap();
@@ -235,7 +237,9 @@ async fn a_gate_with_no_registry_or_one_for_another_environment_does_not_start()
 async fn a_failed_refresh_ends_readiness_at_once_and_the_next_success_restores_it() {
     let (fixture, config, providers, _server) =
         serve(envelope(&snapshot(Environment::Mainnet, 1))).await;
-    let gate = DvnGateClient::connect(config, providers).await.unwrap();
+    let gate = DvnGateClient::connect(config, providers, None)
+        .await
+        .unwrap();
     assert!(gate.ready().await);
 
     let heartbeats = Arc::new(AtomicUsize::new(0));
@@ -286,7 +290,7 @@ async fn a_failed_refresh_ends_readiness_at_once_and_the_next_success_restores_i
 async fn a_published_provider_generation_is_acknowledged_before_the_period_ends() {
     let (fixture, config, providers, _server) =
         serve(envelope(&snapshot(Environment::Mainnet, 1))).await;
-    let gate = DvnGateClient::connect(config, providers.clone())
+    let gate = DvnGateClient::connect(config, providers.clone(), None)
         .await
         .unwrap();
     assert!(gate.ready().await);
@@ -338,14 +342,30 @@ async fn a_published_provider_generation_is_acknowledged_before_the_period_ends(
 async fn a_gate_answer_over_the_size_limit_or_a_redirect_is_refused() {
     let (fixture, config, providers, _server) =
         serve(envelope(&snapshot(Environment::Mainnet, 1))).await;
-    let gate = DvnGateClient::connect(config, providers).await.unwrap();
+    let gate = DvnGateClient::connect(config, providers, None)
+        .await
+        .unwrap();
+    // What the log and the startup error say about a refusal must stay free of the credential
+    // and of the Gate's address: those messages are logged with their text.
+    let plain = |error: String| {
+        assert!(
+            !error.contains("test-only") && !error.contains("127.0.0.1"),
+            "{error}"
+        );
+        error
+    };
 
     // Declared by Content-Length, and streamed without one.
     for reply in [RegistryReply::Oversized, RegistryReply::OversizedStream] {
         fixture.reply_with(reply);
-        let error = gate.refresh().await.unwrap_err().to_string();
+        let error = plain(gate.refresh().await.unwrap_err().to_string());
         assert!(error.contains("exceeds size limit"), "{error}");
     }
+
+    // A status says whether the credential was refused or the Control is unwell.
+    fixture.reply_with(RegistryReply::Unavailable);
+    let error = plain(gate.refresh().await.unwrap_err().to_string());
+    assert!(error.contains("DVN Gate HTTP error 503"), "{error}");
 
     let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let location = format!("http://{}/redirected", elsewhere.local_addr().unwrap());
@@ -357,8 +377,8 @@ async fn a_gate_answer_over_the_size_limit_or_a_redirect_is_refused() {
         }
     });
     fixture.reply_with(RegistryReply::Redirect(location));
-    let error = gate.refresh().await.unwrap_err().to_string();
-    assert!(error.contains("HTTP error"), "{error}");
+    let error = plain(gate.refresh().await.unwrap_err().to_string());
+    assert!(error.contains("DVN Gate HTTP error 307"), "{error}");
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         hits.load(Ordering::SeqCst),

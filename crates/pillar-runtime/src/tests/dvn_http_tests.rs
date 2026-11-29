@@ -4,6 +4,7 @@ use axum::{
     body::{to_bytes, Body, Bytes},
     extract::State,
     http::{Request, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -23,6 +24,7 @@ enum Reply {
     Expired,
     RequestMismatch,
     Allow,
+    GateError,
 }
 #[derive(Clone)]
 struct GateFixture {
@@ -30,6 +32,7 @@ struct GateFixture {
     registry: SignedEnvelope,
     registrations: Arc<Mutex<Vec<Value>>>,
     subjects: Arc<Mutex<Vec<pillar_core::dvn::Subject>>>,
+    metrics: Arc<tokio::sync::Mutex<pillar_metrics::PillarMetrics>>,
 }
 pub(super) fn sign_payload(payload: &impl serde::Serialize, domain: &str) -> SignedEnvelope {
     let payload = serde_json::to_vec(payload).unwrap();
@@ -50,12 +53,15 @@ async fn registration(State(state): State<GateFixture>, Json(body): Json<Value>)
 async fn registry(State(state): State<GateFixture>) -> Json<SignedEnvelope> {
     Json(state.registry)
 }
-async fn authorize(State(state): State<GateFixture>, raw: Bytes) -> Json<Value> {
+async fn authorize(State(state): State<GateFixture>, raw: Bytes) -> Response {
     let request: AuthorizeRequest = serde_json::from_slice(&raw).unwrap();
     state.subjects.lock().unwrap().push(request.subject.clone());
     let reply = *state.reply.lock().unwrap();
+    if matches!(reply, Reply::GateError) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     if matches!(reply, Reply::Deny) {
-        return Json(json!({"decision":"deny", "reason":"paused"}));
+        return Json(json!({"decision":"deny", "reason":"paused"})).into_response();
     }
     let now = pillar_core::dvn::now_ms().unwrap();
     let mut permit = Permit {
@@ -83,7 +89,7 @@ async fn authorize(State(state): State<GateFixture>, raw: Bytes) -> Json<Value> 
     if matches!(reply, Reply::BadSignature) {
         envelope.signature = STANDARD.encode([0; 64]);
     }
-    Json(json!({"decision":"allow", "permit":envelope}))
+    Json(json!({"decision":"allow", "permit":envelope})).into_response()
 }
 struct GateServer(tokio::task::JoinHandle<()>);
 impl Drop for GateServer {
@@ -131,6 +137,7 @@ async fn gate_with(
         registry: sign_payload(&snapshot, REGISTRY_SCHEMA),
         registrations: Arc::new(Mutex::new(vec![])),
         subjects: Arc::new(Mutex::new(vec![])),
+        metrics: Arc::new(tokio::sync::Mutex::new(pillar_metrics::PillarMetrics::new())),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -155,9 +162,13 @@ async fn gate_with(
         ("PILLAR_DVN_INSTANCE_ID".into(), "http-test-instance".into()),
     ]);
     let providers = ProviderSnapshotHandle::new(IndexMap::new(), chains);
-    let client = DvnGateClient::connect(DvnGateConfig::from_env(&vars).unwrap(), providers)
-        .await
-        .unwrap();
+    let client = DvnGateClient::connect(
+        DvnGateConfig::from_env(&vars).unwrap(),
+        providers,
+        Some(state.metrics.clone()),
+    )
+    .await
+    .unwrap();
     assert!(client.ready().await);
     {
         let registrations = state.registrations.lock().unwrap();
@@ -880,4 +891,98 @@ async fn dvn_oft_binding_sends_the_decoded_amount_recipient_and_only_verified_se
     );
     assert_eq!(state.subjects.lock().unwrap().len(), 2);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    // The two refusals at the Gate and the one before it are told apart by the counter.
+    let metrics = state
+        .metrics
+        .lock()
+        .await
+        .render_prometheus("mainnet", "test");
+    assert!(
+        metrics.contains("pillar_dvn_authorizations_total{outcome=\"deny\"} 2\n"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("pillar_dvn_authorizations_total{outcome=\"facts\"} 1\n"),
+        "{metrics}"
+    );
+}
+
+/// A refusal is HTTP 500 whatever its cause, but the cause is a different fixed message in the
+/// body, a different `pillar_dvn_authorizations_total` outcome and, for failures, a log reason.
+/// The body is visible to every caller of a public signing route.
+#[tokio::test]
+async fn dvn_refusals_name_their_stage_in_the_body_and_are_counted_by_outcome() {
+    for (reply, message, outcome) in [
+        (Reply::Deny, "DVN signing denied by policy", "deny"),
+        (Reply::GateError, "DVN Gate HTTP error 401", "gate_error"),
+        (
+            Reply::BadSignature,
+            "Invalid DVN signature",
+            "invalid_permit",
+        ),
+        (
+            Reply::Expired,
+            "DVN permit binding, revision or lifetime mismatch",
+            "invalid_permit",
+        ),
+        (
+            Reply::RequestMismatch,
+            "DVN permit binding, revision or lifetime mismatch",
+            "invalid_permit",
+        ),
+    ] {
+        let (gate, state, _server) = gate(reply).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let event = packet("ethereum", false);
+        let (status, body) = post_sign(
+            http_app(gate, event.clone(), Arc::new(CountSigner(calls.clone()))),
+            &event,
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["statusCode"], 500);
+        assert_eq!(body["body"], message, "{outcome}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let metrics = state
+            .metrics
+            .lock()
+            .await
+            .render_prometheus("mainnet", "test");
+        for known in pillar_metrics::DVN_AUTHORIZATION_OUTCOMES {
+            let expected = u8::from(*known == outcome);
+            assert!(
+                metrics.contains(&format!(
+                    "pillar_dvn_authorizations_total{{outcome=\"{known}\"}} {expected}\n"
+                )),
+                "{outcome} / {known}: {metrics}"
+            );
+        }
+    }
+
+    // And a permitted request is counted as such.
+    let (gate, state, _server) = gate(Reply::Allow).await;
+    let event = packet("ethereum", false);
+    let (status, _) = post_sign(
+        http_app(
+            gate,
+            event.clone(),
+            Arc::new(CountSigner(Arc::new(AtomicUsize::new(0)))),
+        ),
+        &event,
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let metrics = state
+        .metrics
+        .lock()
+        .await
+        .render_prometheus("mainnet", "test");
+    assert!(
+        metrics.contains("pillar_dvn_authorizations_total{outcome=\"allow\"} 1\n"),
+        "{metrics}"
+    );
 }
