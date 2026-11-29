@@ -26,6 +26,7 @@ jobs:
   generated-config:
     name: generated config integrity
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -37,6 +38,7 @@ jobs:
   build:
     name: fmt, clippy, test
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     env:
       # Full debug info for the workspace test build fills the hosted runner's disk.
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -48,7 +50,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets
+      - run: cargo clippy --locked --workspace --all-targets
       - run: cargo test --workspace --locked
         env:
           READ_DOMAIN_ARTIFACT_DIR: ${{ runner.temp }}/pillar-read-domain-http
@@ -64,6 +66,7 @@ jobs:
   msrv:
     name: minimum supported rust version
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Read rust-version from the workspace manifest
@@ -78,6 +81,7 @@ jobs:
   supply-chain:
     name: audit, deny, sbom
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
@@ -105,6 +109,7 @@ jobs:
       id-token: write
       attestations: write
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
