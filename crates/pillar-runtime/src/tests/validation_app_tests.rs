@@ -181,6 +181,105 @@ async fn runtime_app_validator_reports_when_the_acceptance_window_closes() {
     assert!(closing <= std::time::Instant::now() + std::time::Duration::from_secs(1));
 }
 
+/// `FixedValidationChecks` whose block-time read takes `delay`, as a slow provider quorum does.
+struct SlowBlockTimestamp {
+    inner: FixedValidationChecks,
+    delay: std::time::Duration,
+}
+
+#[async_trait]
+impl RuntimeValidationChecks for SlowBlockTimestamp {
+    async fn current_block_timestamp(
+        &self,
+        dst_chain_name: &str,
+        valid_range: ExpirationValidRange,
+    ) -> Result<i64, AppCoreError> {
+        tokio::time::sleep(self.delay).await;
+        self.inner
+            .current_block_timestamp(dst_chain_name, valid_range)
+            .await
+    }
+    fn validate_read_preflight(
+        &self,
+        sent_event: &LzSentEvent,
+        signing_context: &SigningContext,
+    ) -> Result<(), AppCoreError> {
+        self.inner
+            .validate_read_preflight(sent_event, signing_context)
+    }
+    async fn validate_readiness(
+        &self,
+        sent_event: &LzSentEvent,
+        signing_context: &SigningContext,
+    ) -> Result<Vec<pillar_core::ReadBlockPin>, AppCoreError> {
+        self.inner
+            .validate_readiness(sent_event, signing_context)
+            .await
+    }
+    async fn validate_payload_not_signed(
+        &self,
+        sent_event: &LzSentEvent,
+        verifier_address: Option<&str>,
+        dst_chain_name: &str,
+        effective_receive_version: Option<&str>,
+    ) -> Result<Option<u64>, AppCoreError> {
+        self.inner
+            .validate_payload_not_signed(
+                sent_event,
+                verifier_address,
+                dst_chain_name,
+                effective_receive_version,
+            )
+            .await
+    }
+    async fn validate_extra_context(
+        &self,
+        sent_event: &LzSentEvent,
+        signing_context: &SigningContext,
+    ) -> Result<(), AppCoreError> {
+        self.inner
+            .validate_extra_context(sent_event, signing_context)
+            .await
+    }
+    async fn uln_receive_version(
+        &self,
+        lz_message_id: &LzMessageId,
+    ) -> Result<String, AppCoreError> {
+        self.inner.uln_receive_version(lz_message_id).await
+    }
+}
+
+/// GA-366: the window is counted from when the block-time read began. The block it returns was
+/// the head at some instant inside the read, so time the read itself took is not window left.
+#[tokio::test]
+async fn the_acceptance_window_is_counted_from_the_start_of_a_slow_block_time_read() {
+    let validator = RuntimeAppValidator::with_expiration_bounds(
+        Arc::new(SlowBlockTimestamp {
+            inner: FixedValidationChecks {
+                current_timestamp: 60,
+                calls: Arc::new(Mutex::new(Vec::new())),
+                ranges: Arc::new(Mutex::new(Vec::new())),
+            },
+            delay: std::time::Duration::from_millis(500),
+        }),
+        604800,
+        30,
+    );
+
+    // 100 + 30 - 60 = 70 seconds and the second that equals the bound, from the read's start.
+    let before = std::time::Instant::now();
+    let open = validator
+        .validate_expiration("bsc", 100)
+        .await
+        .unwrap()
+        .expect("a window is reported");
+    assert!(open >= before + std::time::Duration::from_secs(71));
+    assert!(
+        open <= before + std::time::Duration::from_millis(71_250),
+        "the 500 ms the read took must not be added to the window"
+    );
+}
+
 #[tokio::test]
 async fn runtime_app_validator_rejects_expiration_range_overflow_before_rpc() {
     let calls = Arc::new(Mutex::new(Vec::new()));
