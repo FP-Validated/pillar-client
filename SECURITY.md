@@ -374,7 +374,9 @@ and Control sees the Gate's destination and traffic volume (not the TLS content)
 `PILLAR_DVN_GATE_CA_FILE` replaces the public roots for the Gate only. `sandbox` and
 `localnet` are not accepted environments: the Gate check fails at startup. The
 `PILLAR_DVN_*` and `PILLAR_DVN_GATE_CA_FILE` values are trimmed of surrounding
-whitespace, so a trailing newline from a mounted Secret is harmless.
+whitespace, so a trailing newline from a mounted Secret is harmless. The token is held in
+memory that is wiped on drop; the environment it was read from and the header copy
+`reqwest` makes for each request are not.
 
 A Client that cannot reach the Gate, or finds no registry revision, does not start.
 While running, the registry is re-read and acknowledged every 10 seconds and at once
@@ -409,6 +411,12 @@ can carry provider text. `/ready` answers 503 only while the registry cannot be
 confirmed: a Pod that holds the wrong key reports ready and counts `invalid_permit`.
 Watch `pillar_background_task_heartbeat_age_seconds{task="dvn_registry_ack"}` for the
 registry side.
+
+Every permit that is accepted logs `DVN signing permit verified` at INFO, inside the
+request's log span, with the permit's `decision_id`, policy revision and safety epoch.
+That id is the key of Control's own audit trail, so it is how a signature in this
+Client's log is tied to the decision that allowed it. The durable signing-attempt audit
+record does not carry it; adding it is a change to that record's schema and was not made.
 
 The registry and permit signatures are verified with `ed25519-dalek` 2.2.0, which uses
 `curve25519-dalek` 4.1.3. RUSTSEC-2026-0620 (2026-11-29) is a scalar-multiplication
@@ -959,12 +967,17 @@ operator-side control is named where one exists.
   the scanned event to the resolved packet, but the preimage is the committee's: give every
   Canton deployment its own committee key set (L-55).
 - A request is refused with the `Expiration has already passed` 400 if the signing window,
-  `expiration` plus the maximum-expiration grace period counted from the block time the
-  expiry check read (through the whole second that equals that bound, as the check accepts
-  it), has closed on the local monotonic clock when the key is about to be used. The check
-  runs after readiness and before the policy gate, and again before each wallet. The block
-  time is read from the destination chain's providers, so this bounds the time between that
-  reading and signing; it does not shorten the grace period (GA-366).
+  `expiration` plus the maximum-expiration grace period counted from the start of the
+  block-time read the expiry check made (through the whole second that equals that bound, as
+  the check accepts it), has closed on the local monotonic clock when the key is about to be
+  used. The check runs after readiness and before the policy gate, and again before each
+  wallet. The block time is read from the destination chain's providers, so this bounds the
+  time between that reading and signing; it does not shorten the grace period. Counting from
+  the start of the read means a slow provider quorum cannot stretch the window. The head's own
+  age is still counted as window the destination may already have used: up to one block
+  interval, and up to a second more for a chain whose timestamp is a truncated wall clock
+  (Canton). The window is therefore slightly longer than the destination's, never shorter
+  (GA-366).
 - Dependency limits. An AWS profile's `duration_seconds` is sent only when this service
   assumes the role itself: a role with `source_profile` or `credential_source`; a profile
   that sets it with `web_identity_token_file` or `mfa_serial` is refused (I-07). The SSO token

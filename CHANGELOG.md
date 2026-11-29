@@ -69,6 +69,7 @@ Findings are those of the `pillar-client-action-required` audit (131 items); its
 ### Remediation Review (GA-345 to GA-371)
 
 Findings are those of the Remediation Review round, cited by submission ID because its `M-`, `L-` and `I-` numbers repeat earlier ones.
+This list covers GA-345 to GA-349 and GA-359 to GA-371. No change in this repository addresses GA-350 to GA-358, and the review's disposition of those nine (fixed elsewhere, rejected or still open) is not recorded here; the Release A pull request states that its other 17 unresolved findings were left for later changes.
 
 - GA-360 (L-01): a `oneOf` alternative that asks for no entity (`{ "internal": 0 }`, `{}`, or `{ "internal": "max" }` over a pool without that category) is refused when the strategy loads and again at dispatch. It was met by `allOf` alone, so listing it beside a demanding alternative let a single provider stand in for that alternative's requirement. Configurations that relied on it no longer start; fix the alternative or remove it.
 - GA-369 (L-06): READ target calls decide proxy use with the same predicate as every other HTTP path, so `http://localhost` is no longer routed through the system proxy (with its provider headers and `eth_call` body) while a literal loopback address was not. The decision lives in `pillar_config::is_proxy_exempt_target`.
@@ -98,6 +99,19 @@ Findings are those of the Remediation Review round, cited by submission ID becau
 - A permit that has run out when a call reaches the signer is refused before the durable audit arms an attempt (`sign_effect`, `sign_owned_effect`). It used to leave a retained `outcome_unknown` attempt that counted against `PILLAR_AUDIT_MAX_ATTEMPTS` although no backend call was made. A permit that runs out during the attempt write still leaves one.
 - CI: every job has a `timeout-minutes`, and `cargo clippy` runs with `--locked` like the test and MSRV jobs.
 - Documented: the permit lifetime against the default KMS admission and audit timeouts, the Docker `HEALTHCHECK` through `/ready` during a Control outage, the rotation check (a Pod holding the old key can report ready), and that restoring Control to an older state needs the Clients restarted.
+
+### DVN policy audit follow-up, third round
+
+- Readiness and the acknowledgement are judged against the provider generation serving now, not the generation the calling request pinned. A request that began before a provider-config publish was refused for being older as soon as the new generation was acknowledged.
+- Each accepted permit logs `DVN signing permit verified` with its `decision_id`, policy revision and safety epoch, so a signature can be tied to Control's audit trail. The durable signing-attempt record still does not carry the id.
+- GA-366: the acceptance window is counted from the start of the block-time read, not from its return, so a slow provider quorum no longer lengthens it.
+- A larger agreeing value from a second provider entity no longer marks a failed quorum as a local overload (`Admission`); it now reports the missing quorum. The vote counted before and still does.
+- The signing-intent digest length-frames the hash and the scopes and uses the domain tag `pillar.dvn-intent/v2`. No collision of the earlier concatenation was found (JSON escaping keeps a scope string from imitating the structure that follows the data), so this is hardening, not a repair. Control never recomputes the digest (it checks its format and echoes it into the permit), so the Gate contract is unchanged.
+- The Gate token is held in `Zeroizing` memory like the other bearer credentials.
+- Removed: `pillar_core::dvn::DenySigningPolicy` (unused here and in `pillar-rpc`; `PillarApp::signing_policy` is a required field, so its comment about a default was wrong) and `pillar_config::ENV_VAR_NAMES` (no consumer, Rust constant names rather than variable names, and already missing `PILLAR_DVN_GATE_CA_FILE`, `PILLAR_AUDIT_*` and the admission and KMS limits). Both crates are `publish = false`.
+- `clippy.toml` bans the type `futures::stream::FuturesUnordered` as well as `::new`, so `FuturesUnordered::default()` and `collect::<FuturesUnordered<_>>()` need the same explicit exemption as the constructor. Only `provider_health/quorum.rs`, the READ command ordering, the client's own fan-out and test code are exempt.
+- CI: the container job also starts the image with every setting valid except the Gate's and requires the Gate refusal, because the existing preflight only showed that some setting is required.
+- Tests added: the production assembly (`from_env_map_with_core_dependencies` without the test policy) against a Gate fixture, covering startup refusal, a permit-gated signature, a denial, and the background acknowledgement of a new roster; `EvmPacketSentResolver::verified_token_sender` over a voted receipt.
 
 ### Changed
 

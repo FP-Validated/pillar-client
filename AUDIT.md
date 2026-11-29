@@ -1088,6 +1088,13 @@ under "Unreleased" in [CHANGELOG.md](CHANGELOG.md).
 | #20 | 2026-11-26 | `16589e2` | Release B/C: provider quorum, admission, READ and destination-validation hardening (GA-345, GA-346, GA-348, GA-359, GA-362, GA-363, GA-365, GA-367, GA-368, GA-370, GA-371) | Run [45728802612](https://github.com/FP-Validated/pillar-client/actions/runs/45728802612) on `16589e2`: 6/6 jobs |
 | #21 | 2026-11-26 | `d69c6d0` | `PILLAR_DVN_GATE_CA_FILE`: a private CA bundle for the Gate | Run [45741436673](https://github.com/FP-Validated/pillar-client/actions/runs/45741436673) on `d69c6d0`: 6/6 jobs |
 
+Pull requests #16 and #17 (the 131-finding action-required audit and the review of its fixes)
+and the per-finding outcomes of the Remediation Review (GA-345 to GA-371, including the nine
+IDs no change here addresses) are recorded in
+[`audit/action-required-response.md`](audit/action-required-response.md) and
+[`audit/remediation-review-response.md`](audit/remediation-review-response.md). This section
+keeps to #18 to #21 and the follow-up rounds below.
+
 The 2026-11-17 change review of #18 (this repository at `70ca9e1`, `pillar-rpc` at its PR 19 head)
 reproduced five defects and two informational items. The cause of every one sits on the
 Control side (`pillar-rpc`: key-rotation reseal, worker initialisation without the API-only
@@ -1175,3 +1182,84 @@ the maintainers; see "Gate transport, timing and outcomes" in `SECURITY.md`.
   verified token sender, every chain a deployment can serve binds in the Gate roster
   (`every_chain_a_deployment_can_serve_has_a_gate_binding`), CI jobs have timeouts and clippy
   runs `--locked`, CONTRIBUTING says what a local run needs, and `release/pre-gate-a` is noted.
+
+### 2026-11-30 third round
+
+Fourteen items of the first round and the `ENV_VAR_NAMES` item of the second were still open.
+All fifteen were handled. Four were handled only in part (GA-366, which still counts the head
+block's age; the decision id, which is logged but not stored in the audit record; the two
+response documents, which carry the changelog's grouped outcomes; and the Remediation Review's
+GA-350 to GA-358, whose disposition is unknown). Five decisions were left to the maintainers.
+
+Fixed with a test that fails without the fix (the first three were run on the previous code, the
+log test with its line altered):
+
+- Readiness and the roster acknowledgement compared the provider generation a request had pinned,
+  so a request that began before a provider-config publish was refused once the new generation
+  was acknowledged. They now use the serving generation
+  (`a_request_pinned_to_an_older_generation_is_ready_once_the_serving_one_is_acknowledged`).
+- A larger agreeing value from a second provider entity set the quorum's deferred `Overloaded`
+  although nothing local was exhausted, so a failed quorum read as an overload
+  (`a_larger_agreeing_value_from_another_entity_is_not_a_capacity_refusal`: `Admission(Overloaded)`
+  before, the missing-quorum error after).
+- GA-366: the acceptance window was counted from the return of the block-time read, so a slow
+  quorum lengthened it (`the_acceptance_window_is_counted_from_the_start_of_a_slow_block_time_read`).
+  Only that part is fixed. The head block's own age, up to one block interval, and for Canton the
+  truncated wall clock (up to one second), still make the window slightly longer than the
+  destination's. A bound on that needs a destination clock this service does not have.
+- Accepted permits are now logged with the Gate's `decision_id`
+  (`a_permitted_signing_logs_the_gate_decision_id`; removing the log line fails it). The durable
+  attempt record still does not carry the id: that is a schema change and was not made.
+
+Fixed with a test that guards the assembly, checked by removing the code under test:
+
+- No test ran the production assembly, because every server test builds the app with the test
+  policy. `the_production_assembly_signs_only_on_gate_permits_and_keeps_acknowledging_the_roster`
+  and `the_production_assembly_does_not_start_without_a_complete_and_reachable_gate` run
+  `from_env_map_with_core_dependencies` against a Gate fixture. Replacing the background refresh
+  task by an aborted one makes the first fail.
+- `EvmPacketSentResolver::verified_token_sender` had no test over a voted receipt
+  (`the_evm_resolver_returns_the_oft_sender_from_the_voted_receipt_and_only_for_evm_sources`).
+
+Hardening with no failing case to show:
+
+- The signing-intent digest length-frames the hash and the scopes (`pillar.dvn-intent/v2`). No
+  collision of the old concatenation was found: JSON escaping keeps a scope string from imitating
+  what follows the data. Control never recomputes the digest (it checks its format and echoes it
+  into the permit).
+  `the_intent_digest_binds_every_input_and_ignores_only_scope_order_and_the_hex_prefix` passes
+  before and after.
+- The Gate token is `Zeroizing`. `clippy.toml` bans the type `FuturesUnordered`, which closes
+  `default()` and `collect::<FuturesUnordered<_>>()`; a probe using `Default::default()` was
+  flagged and then removed. A fully inferred `collect()` is still not caught.
+- `DenySigningPolicy` (no user in this workspace or in `pillar-rpc` at `9042aa3`) and
+  `ENV_VAR_NAMES` (no consumer, Rust constant names rather than variable names) were removed.
+- The container job also starts the image with only the Gate settings missing and requires the
+  Gate refusal. The same settings were run against a locally built `pillar` binary, which refused
+  with that message; the container step itself has not run outside CI.
+
+Documentation: `audit/development-history.md` continues past 2.6.2 at pull-request level,
+`audit/action-required-response.md` and `audit/remediation-review-response.md` record PR #16,
+#17 and the Remediation Review (their outcomes are the changelog's, grouped; the reports'
+finding titles are not in this repository), and the changelog says that GA-350 to GA-358 are
+not addressed by any change here and that their disposition is not recorded.
+
+Left for the maintainers, not changed: whether a policy refusal and a Gate failure should stop
+being the same HTTP 500, whether a public signing route should show stage messages, the
+default KMS admission and audit timeouts against the 2 s permit, the Cargo version of the
+release that ships the environment contract, and whether to keep the RUSTSEC-2026-0620 ignore.
+On the last one, `curve25519-dalek` 5.1.0 was published on 2026-11-29 and `ed25519-dalek` 3.0.0
+on 2026-07-06; this workspace is pinned to `ed25519-dalek` 2.2.0, which needs 4.x, so the fix
+is a major upgrade of that dependency in `pillar-core`, `pillar-layerzero` and `pillar-signer`,
+not a wait.
+
+Checks (Rust 1.98.1, one pass after the last code edit): `cargo fmt --all --check`;
+`RUSTFLAGS="-D warnings" cargo clippy --locked --workspace --all-targets`;
+`cargo test --workspace --locked --no-fail-fast` with a fresh `READ_DOMAIN_ARTIFACT_DIR` (1,407
+passed, 15 ignored, 0 failed; the runtime suite alone was run five times, 846 passed each);
+`cargo +1.94.1 check --workspace --locked --all-targets`; `cargo audit`; `cargo deny check`;
+`check-generated-config-integrity.mjs`; `build-acceptance-matrix.mjs --check`. Runs that reused a
+`READ_DOMAIN_ARTIFACT_DIR` failed `read_data_http_e2e` with "File exists", and
+`provider_config_refresh_failure_logs_the_position_but_not_the_value` failed in three of the
+four runs that reused it; neither failed in the five runs with a fresh directory. Not run: real
+Gate, KMS and chain signing, PostgreSQL durable audit, the container image build.

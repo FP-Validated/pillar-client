@@ -2,7 +2,8 @@
 
 This is a retrospective reading guide to the original public Git history through
 Pillar Client 2.6.2, source commit
-[`3f39fba`](https://github.com/FP-Validated/pillar-client/commit/3f39fbad972794e5a9c598ea46a310334a4a4415).
+[`3f39fba`](https://github.com/FP-Validated/pillar-client/commit/3f39fbad972794e5a9c598ea46a310334a4a4415),
+followed by a pull-request-level continuation (sections 8 to 12) for what landed after it.
 It explains how the delivered work relates to the signing trust boundaries. It is
 not an external audit report, certification, or a new account of past approvals.
 
@@ -19,6 +20,9 @@ source baseline into 79 retrospective tasks. Original commits, merge ancestry,
 and tags remain authoritative and unchanged. Grouping related corrections or
 separating a broad change is an editorial aid, not a replacement for Git evidence.
 The map contains canonical source SHAs, not unpublished reconstructed commit IDs.
+Sections 8 to 12 continue past that baseline at pull-request level only. They are not in the
+task map, which stops at the baseline, and they cite merge commits and the pull requests'
+own descriptions rather than a regrouping of commits.
 
 - **Objective** describes the engineering purpose of a group of changes, inferred
   retrospectively from its implementation and recorded explanations, not an
@@ -28,7 +32,8 @@ The map contains canonical source SHAs, not unpublished reconstructed commit IDs
 - **Verification** is attributed to a specific source and dated report. A release
   commit, passing fixture, or healthy pod is not proof of a live signing path.
 
-Dates below follow the recorded commit author dates in KST. They are not
+Dates in sections 1 to 7 follow the recorded commit author dates in KST; sections 8 to 12
+use pull-request merge dates in UTC. They are not
 independently verified publication or deployment timestamps. Later changes can
 replace earlier policy; use [SECURITY.md](../SECURITY.md) and the current source
 for current behavior. Public commit dates do not establish when work was first
@@ -212,9 +217,107 @@ resources without excluding valid protocol inputs.
 for these specific sources. It is not evidence that every acceptance row or live
 chain pathway was exercised. The default suite still skips external-input tests.
 
+## 8. Main Review rounds 1 to 3 and releases 2.7.0 to 2.7.3
+
+**Period:** October 20-27, 2026 (pull-request merge dates are UTC in sections 8 to 12).
+
+**Objective:** bound provider-controlled input and retained quorum values, and bind
+source evidence for the non-EVM families, after three audit rounds written against 2.6.2.
+
+**Delivered:**
+
+- Round 1: eleven per-finding commits,
+  [`f30bb38`](https://github.com/FP-Validated/pillar-client/commit/f30bb38) to
+  [`5a593e1`](https://github.com/FP-Validated/pillar-client/commit/5a593e1)
+  ([response](round1-response.md)).
+- Round 2 and releases 2.7.0 and 2.7.1:
+  [`637921a`](https://github.com/FP-Validated/pillar-client/commit/637921a) and
+  [`811178d`](https://github.com/FP-Validated/pillar-client/commit/811178d)
+  ([response](round2-response.md)).
+- Round 3, H-01, M-15, M-16, H-02 and M-18 to M-25, and the full findings list:
+  [round 3](round3-response.md), [H-01, M-15, M-16](h01-m15-m16-response.md),
+  [H-02, M-18 to M-21](h02-m18-m21-response.md), [M-22 to M-25](m22-m25-response.md) and the
+  [full findings list](full-csv-response.md).
+- [PR #5](https://github.com/FP-Validated/pillar-client/pull/5)
+  (`5fbaadd`, October 27) released 2.7.2,
+  [PR #6](https://github.com/FP-Validated/pillar-client/pull/6) (`db1053a`) fixed a Sui null
+  `executionError` and the Stellar health probe size, and
+  [PR #7](https://github.com/FP-Validated/pillar-client/pull/7) (`1c44815`) released 2.7.3.
+
+**Verification boundary:** each response document states what it ran and what it did not;
+none is live signing evidence.
+
+## 9. M-89 to M-95 and release 2.7.4
+
+**Period:** October 29, 2026.
+
+**Objective:** close the findings of a further Main Review submission that were still
+present on 2.7.3.
+
+**Delivered:** [PR #8](https://github.com/FP-Validated/pillar-client/pull/8) (`574ce42`),
+the 2.7.4 release [PR #9](https://github.com/FP-Validated/pillar-client/pull/9) (`0369145`),
+and the records of the rollout and its live evidence
+([PR #10](https://github.com/FP-Validated/pillar-client/pull/10),
+[PR #11](https://github.com/FP-Validated/pillar-client/pull/11)). See the
+[response](m89-m95-response.md).
+
+**Verification boundary:** [Audit guide, section 25](../AUDIT.md#25-m-89-to-m-95-remediation-and-274-rollout--2026-10-29)
+separates what was observed on mainnet from what only the end-to-end test exercises.
+
+## 10. M-96 to I-03 and release 2.7.5
+
+**Period:** November 2-4, 2026.
+
+**Objective:** answer the 65 findings that were not resolved in the client's findings export.
+
+**Delivered:** [PR #12](https://github.com/FP-Validated/pillar-client/pull/12) (`d37d212`, M-96
+to M-108), [PR #13](https://github.com/FP-Validated/pillar-client/pull/13) (`f76b0cd`, M-109, L-05
+to L-52, I-02, I-03), the 2.7.5 release
+[PR #14](https://github.com/FP-Validated/pillar-client/pull/14) (`0faea3a`) and the
+[response](m96-i03-response.md)
+([PR #15](https://github.com/FP-Validated/pillar-client/pull/15), `7812e5f`).
+
+**Verification boundary:** the response states that the fixes were read in the diff and that CI
+passed; it claims no live signing or provider test.
+
+## 11. The action-required audit and its review
+
+**Period:** November 11, 2026.
+
+**Objective:** answer the 131 findings of an external `pillar-client-action-required` audit
+(H-06 to I-38), then the gaps an independent review found in that answer.
+
+**Delivered:** [PR #16](https://github.com/FP-Validated/pillar-client/pull/16) (`f95b88c`) and
+[PR #17](https://github.com/FP-Validated/pillar-client/pull/17) (`36e1408`). Both are listed
+under "Unreleased" in the changelog; no tag follows `v2.7.5`. See the
+[response](action-required-response.md).
+
+**Verification boundary:** the response repeats the checks the pull requests record and adds none.
+
+## 12. The mandatory DVN Control Gate and the Remediation Review releases
+
+**Period:** November 17-26, 2026, then follow-up audit rounds opened on November 29.
+
+**Objective:** make every signing boundary depend on an online policy decision, and answer the
+Remediation Review (GA-345 to GA-371).
+
+**Delivered:** [PR #18](https://github.com/FP-Validated/pillar-client/pull/18) (`70ca9e1`, the
+Gate), [PR #19](https://github.com/FP-Validated/pillar-client/pull/19) (`1b058f2`, Release A),
+[PR #20](https://github.com/FP-Validated/pillar-client/pull/20) (`16589e2`, Release B/C) and
+[PR #21](https://github.com/FP-Validated/pillar-client/pull/21) (`d69c6d0`, a private CA bundle
+for the Gate). The [Remediation Review response](remediation-review-response.md) lists every
+finding, including the nine (GA-350 to GA-358) that no change here addresses.
+[PR #22](https://github.com/FP-Validated/pillar-client/pull/22) carries the audit follow-up
+rounds that [Audit guide, section 26](../AUDIT.md#26-dvn-selective-signing-policy-and-the-remediation-review-releases--2026-11-17-to-2026-11-26)
+records; use that section and the pull request for its state.
+
+**Verification boundary:** hosted CI runs are listed in the audit guide. No cloud KMS signature,
+fleet rollout or Control restore was exercised from this repository.
+
 ## Reading the audit evidence
 
-Use this chronology and the task map to find the original changes, then consult:
+Use this chronology and the task map (through 2.6.2) or the pull-request sections 8 to 12 to
+find the original changes, then consult:
 
 - [Audit guide](../AUDIT.md): threat model, reproduction commands, ignored tests,
   dated review/test/deployment reports, and evidence-access limitations.
@@ -223,6 +326,13 @@ Use this chronology and the task map to find the original changes, then consult:
 - [Changelog](../CHANGELOG.md): version-specific behavior and breaking changes.
 - [Acceptance ledger](acceptance/acceptance-rows.md): coverage classifications,
   including incomplete and upstream-unsupported cases; counts are not test totals.
+- Remediation responses, one per audit round, in this directory:
+  [round 1](round1-response.md), [round 2](round2-response.md), [round 3](round3-response.md),
+  [H-01, M-15, M-16](h01-m15-m16-response.md), [H-02, M-18 to M-21](h02-m18-m21-response.md),
+  [M-22 to M-25](m22-m25-response.md), [full findings list](full-csv-response.md),
+  [M-89 to M-95](m89-m95-response.md), [M-96 to I-03](m96-i03-response.md),
+  [action-required audit](action-required-response.md) and
+  [Remediation Review](remediation-review-response.md).
 
 This document adds no new claim of historical verification or production rollout.
 It does not replace original commit IDs with a reconstructed history, move release
