@@ -325,3 +325,50 @@ async fn rejects_permit_superseded_while_waiting_for_backend_admission() {
         .check("solana", "wallet", "kms_azure", &hash)
         .is_err());
 }
+
+fn scope(chain: &str, wallet: &str, backend: &str) -> SigningScope {
+    SigningScope {
+        chain_name: chain.into(),
+        wallet_name: wallet.into(),
+        backend: backend.into(),
+    }
+}
+
+/// The digest is what ties a permit to the exact hash and wallets being signed. Anything that
+/// changes either must change it; only the order of scopes and the `0x` prefix may not.
+#[test]
+fn the_intent_digest_binds_every_input_and_ignores_only_scope_order_and_the_hex_prefix() {
+    let (a, b) = (scope("bsc", "w1", "local"), scope("bsc", "w2", "local"));
+    let base = intent_digest("0xaabb", &[a.clone(), b.clone()]).unwrap();
+    assert_eq!(
+        base,
+        intent_digest("aabb", &[b.clone(), a.clone()]).unwrap()
+    );
+    for (what, other) in [
+        ("data", intent_digest("0xaabc", &[a.clone(), b.clone()])),
+        (
+            "data length",
+            intent_digest("0xaabb00", &[a.clone(), b.clone()]),
+        ),
+        (
+            "a scope removed",
+            intent_digest("0xaabb", std::slice::from_ref(&a)),
+        ),
+        (
+            "chain",
+            intent_digest("0xaabb", &[scope("ethereum", "w1", "local"), b.clone()]),
+        ),
+        (
+            "wallet",
+            intent_digest("0xaabb", &[scope("bsc", "w3", "local"), b.clone()]),
+        ),
+        (
+            "backend",
+            intent_digest("0xaabb", &[scope("bsc", "w1", "kms_aws"), b.clone()]),
+        ),
+    ] {
+        assert_ne!(base, other.unwrap(), "{what} must change the digest");
+    }
+    assert!(intent_digest("0xaabb", &[a.clone(), a]).is_err());
+    assert!(intent_digest("0x", &[b]).is_err());
+}
