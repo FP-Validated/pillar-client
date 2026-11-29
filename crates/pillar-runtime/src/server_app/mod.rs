@@ -108,6 +108,11 @@ pub(crate) fn filtered_available_chain_names(
 /// at each spawn so the set of loops this process runs is readable in one place.
 pub(crate) const PROVIDER_RANK_REFRESH_TASK: &str = "provider_rank_refresh";
 pub(crate) const PROVIDER_HEALTH_CACHE_REFRESH_TASK: &str = "provider_health_cache_refresh";
+/// Stamped at the start of every DVN Gate registry refresh attempt, successful or not.
+pub(crate) const DVN_REGISTRY_REFRESH_TASK: &str = "dvn_registry_refresh";
+/// Stamped only when a refresh applied and acknowledged a registry: its age is how long the
+/// Gate has been unable to confirm this instance, and signing is denied once it passes 25s.
+pub(crate) const DVN_REGISTRY_ACK_TASK: &str = "dvn_registry_ack";
 
 pub(crate) async fn seed_provider_rank_if_current(
     rank_tracker: &ProviderRankTracker,

@@ -17,6 +17,13 @@ use std::{
 };
 use tokio::sync::RwLock;
 
+/// How often the registry is re-read and re-acknowledged while the process runs.
+const REFRESH_PERIOD: Duration = Duration::from_secs(10);
+/// How often the loop checks whether a new provider generation needs an acknowledgement sooner.
+const REFRESH_POLL: Duration = Duration::from_secs(1);
+/// How long one acknowledgement keeps the Gate ready; a failed refresh ends it at once.
+const READY_WINDOW: Duration = Duration::from_secs(25);
+
 pub(crate) struct DvnGateConfig {
     url: url::Url,
     ca_file: Option<String>,
@@ -75,9 +82,21 @@ impl DvnGateConfig {
     }
 
     fn transport(&self) -> Result<reqwest::Client, String> {
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5));
+        self.transport_from(reqwest::Client::builder())
+    }
+
+    /// The Gate carries the bearer token, the instance identity and every signing request, so
+    /// it follows the same proxy rule as every other HTTP path (GA-369): a literal loopback
+    /// address or `localhost` never goes through an environment proxy. Any other Gate origin
+    /// still honours the operator's proxy settings.
+    fn transport_from(&self, builder: reqwest::ClientBuilder) -> Result<reqwest::Client, String> {
+        let mut builder = if pillar_config::is_proxy_exempt_target(&self.url) {
+            builder.no_proxy()
+        } else {
+            builder
+        }
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5));
         if let Some(path) = &self.ca_file {
             let pem = std::fs::read(path)
                 .map_err(|error| format!("Cannot read PILLAR_DVN_GATE_CA_FILE: {error}"))?;
@@ -215,7 +234,7 @@ impl DvnGateClient {
         Ok(())
     }
 
-    async fn refresh(&self) -> Result<(), AppCoreError> {
+    pub(crate) async fn refresh(&self) -> Result<(), AppCoreError> {
         let current = self.state.read().await.clone();
         let after = current.as_ref().map_or(0, |state| state.snapshot.revision);
         let (chains, generation) = self.roster()?;
@@ -292,34 +311,66 @@ impl DvnGateClient {
 
     pub(crate) async fn ready(&self) -> bool {
         self.state.read().await.as_ref().is_some_and(|state| {
-            state.acknowledged_at.elapsed() < Duration::from_secs(25)
+            state.acknowledged_at.elapsed() < READY_WINDOW
                 && state.provider_generation == self.providers.generation()
         })
     }
 
+    /// Re-reads and re-acknowledges the registry every [`REFRESH_PERIOD`], and at once when a
+    /// new provider generation is published: `ready` is tied to the generation the last
+    /// acknowledgement covered, so waiting out the period would deny signing for up to that
+    /// long after every accepted provider-config change.
+    ///
+    /// `heartbeat` stamps each attempt; `acknowledged` stamps only an attempt that applied and
+    /// acknowledged a registry, so a Gate that keeps failing reads as a growing age.
     pub(crate) fn spawn_refresh(
         self: &Arc<Self>,
         heartbeat: impl Fn() + Send + 'static,
+        acknowledged: impl Fn() + Send + 'static,
     ) -> tokio::task::JoinHandle<()> {
         let gate = self.clone();
         tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                heartbeat();
-                if gate.refresh().await.is_err() {
-                    gate.fence.registry_revision.store(0, Ordering::Release);
-                    // Do not log tokens, policy facts, addresses, or transport response bodies.
-                    tracing::warn!(
-                        "DVN registry refresh or ACK failed; signing remains fail-closed"
-                    );
-                    if let Some(state) = gate.state.write().await.as_mut() {
-                        // Preserve the monotonic revision/digest for the next fetch, but revoke readiness.
-                        Arc::make_mut(state).acknowledged_at =
-                            Instant::now() - Duration::from_secs(25);
-                    }
+            gate.run_refresh(REFRESH_PERIOD, REFRESH_POLL, heartbeat, acknowledged)
+                .await;
+        })
+    }
+
+    pub(crate) async fn run_refresh(
+        &self,
+        period: Duration,
+        poll: Duration,
+        heartbeat: impl Fn(),
+        acknowledged: impl Fn(),
+    ) {
+        let mut last_attempt = Instant::now();
+        // The generation the applied registry was acknowledged for: a publish between `connect`
+        // and this loop starting must still be acknowledged ahead of the period.
+        let mut attempted_generation = match self.state.read().await.as_ref() {
+            Some(state) => state.provider_generation,
+            None => self.providers.generation(),
+        };
+        loop {
+            tokio::time::sleep(poll).await;
+            let generation = self.providers.generation();
+            // A failed attempt for a generation is retried on the period, not on every poll.
+            if last_attempt.elapsed() < period && generation == attempted_generation {
+                continue;
+            }
+            last_attempt = Instant::now();
+            attempted_generation = generation;
+            heartbeat();
+            if self.refresh().await.is_ok() {
+                acknowledged();
+            } else {
+                self.fence.registry_revision.store(0, Ordering::Release);
+                // Do not log tokens, policy facts, addresses, or transport response bodies.
+                tracing::warn!("DVN registry refresh or ACK failed; signing remains fail-closed");
+                if let Some(state) = self.state.write().await.as_mut() {
+                    // Preserve the monotonic revision/digest for the next fetch, but revoke readiness.
+                    Arc::make_mut(state).acknowledged_at = Instant::now() - READY_WINDOW;
                 }
             }
-        })
+        }
     }
 }
 

@@ -272,11 +272,15 @@ where
         });
         let mut background_tasks = vec![provider_rank_refresh, provider_health_cache_refresh];
         if let Some(gate) = &dvn_gate {
-            let heartbeat = metrics
-                .lock()
-                .await
-                .register_background_task("dvn_registry_refresh");
-            background_tasks.push(gate.spawn_refresh(move || heartbeat.stamp()));
+            let (heartbeat, acknowledged) = {
+                let mut registry = metrics.lock().await;
+                (
+                    registry.register_background_task(DVN_REGISTRY_REFRESH_TASK),
+                    registry.register_background_task(DVN_REGISTRY_ACK_TASK),
+                )
+            };
+            background_tasks
+                .push(gate.spawn_refresh(move || heartbeat.stamp(), move || acknowledged.stamp()));
         }
 
         Ok(Self {

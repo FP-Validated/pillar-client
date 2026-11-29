@@ -31,7 +31,7 @@ struct GateFixture {
     registrations: Arc<Mutex<Vec<Value>>>,
     subjects: Arc<Mutex<Vec<pillar_core::dvn::Subject>>>,
 }
-fn sign_payload(payload: &impl serde::Serialize, domain: &str) -> SignedEnvelope {
+pub(super) fn sign_payload(payload: &impl serde::Serialize, domain: &str) -> SignedEnvelope {
     let payload = serde_json::to_vec(payload).unwrap();
     let mut signed = domain.as_bytes().to_vec();
     signed.push(0);
