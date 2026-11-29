@@ -1,5 +1,10 @@
 // Test code parses its own committed fixtures; production parsing goes through pillar_core::json.
-#![cfg_attr(test, allow(clippy::disallowed_methods))]
+// It also builds synthetic fan-outs.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_types))]
+#[expect(
+    clippy::disallowed_types,
+    reason = "client signing services, not chain RPC providers"
+)]
 use futures::{stream::FuturesUnordered, StreamExt};
 use pillar_core::{
     PillarApiRequestV1, PillarApiRequestV2, PillarApiResponse, ProviderHealthReport,
@@ -326,6 +331,7 @@ where
 
         #[expect(
             clippy::disallowed_methods,
+            clippy::disallowed_types,
             reason = "client signing services, not chain RPC providers"
         )]
         let mut requests = FuturesUnordered::new();

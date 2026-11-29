@@ -1,5 +1,6 @@
-// Test code parses its own committed fixtures; production parsing goes through pillar_core::json.
-#![cfg_attr(test, allow(clippy::disallowed_methods))]
+// Test code parses its own committed fixtures (production parsing goes through pillar_core::json)
+// and builds synthetic fan-outs (production fan-out goes through provider_health::quorum_requests).
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_types))]
 mod audit;
 mod audit_tls;
 mod aws_client;
