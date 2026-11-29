@@ -27,6 +27,9 @@ enum RegistryReply {
     Registry(SignedEnvelope),
     NoContent,
     Unavailable,
+    Oversized,
+    OversizedStream,
+    Redirect(String),
 }
 
 #[derive(Clone)]
@@ -60,6 +63,26 @@ async fn registry(
         RegistryReply::Registry(envelope) => Json(envelope).into_response(),
         RegistryReply::NoContent => StatusCode::NO_CONTENT.into_response(),
         RegistryReply::Unavailable => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        RegistryReply::Oversized => {
+            vec![b'a'; pillar_core::dvn::MAX_ENVELOPE_BYTES + 1].into_response()
+        }
+        RegistryReply::OversizedStream => {
+            let chunk = || {
+                Ok::<_, std::io::Error>(bytes::Bytes::from(vec![
+                    b'a';
+                    pillar_core::dvn::MAX_ENVELOPE_BYTES
+                        / 2
+                        + 1
+                ]))
+            };
+            axum::body::Body::from_stream(futures::stream::iter([chunk(), chunk(), chunk()]))
+                .into_response()
+        }
+        RegistryReply::Redirect(location) => (
+            StatusCode::TEMPORARY_REDIRECT,
+            [(axum::http::header::LOCATION, location)],
+        )
+            .into_response(),
     }
 }
 
@@ -309,4 +332,42 @@ async fn a_published_provider_generation_is_acknowledged_before_the_period_ends(
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(fixture.acknowledged_revisions().len(), acknowledged + 1);
     worker.abort();
+}
+
+#[tokio::test]
+async fn a_gate_answer_over_the_size_limit_or_a_redirect_is_refused() {
+    let (fixture, config, providers, _server) =
+        serve(envelope(&snapshot(Environment::Mainnet, 1))).await;
+    let gate = DvnGateClient::connect(config, providers).await.unwrap();
+
+    // Declared by Content-Length, and streamed without one.
+    for reply in [RegistryReply::Oversized, RegistryReply::OversizedStream] {
+        fixture.reply_with(reply);
+        let error = gate.refresh().await.unwrap_err().to_string();
+        assert!(error.contains("exceeds size limit"), "{error}");
+    }
+
+    let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let location = format!("http://{}/redirected", elsewhere.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    tokio::spawn(async move {
+        while elsewhere.accept().await.is_ok() {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    fixture.reply_with(RegistryReply::Redirect(location));
+    let error = gate.refresh().await.unwrap_err().to_string();
+    assert!(error.contains("HTTP error"), "{error}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "the bearer token never followed the redirect"
+    );
+    assert_eq!(
+        fixture.acknowledged_revisions(),
+        [0, 1],
+        "nothing was applied"
+    );
 }

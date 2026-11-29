@@ -436,3 +436,26 @@ fn refuses_a_registry_for_another_environment_schema_or_revision_zero() {
     assert!(check(registry(Environment::Mainnet, 0, REGISTRY_SCHEMA)).is_err());
     assert!(check(registry(Environment::Mainnet, 1, "pillar.dvn-registry/v2")).is_err());
 }
+
+#[test]
+fn trims_the_whitespace_a_mounted_secret_or_file_leaves_on_gate_settings() {
+    let mut vars = gate_vars("https://policy.example/");
+    for (name, padded) in [
+        ("PILLAR_DVN_GATE_TOKEN", "  secret\n"),
+        ("PILLAR_DVN_GATE_KEY_ID", "unit-test\n"),
+        ("PILLAR_DVN_WORKLOAD_ID", "test-workload\r\n"),
+        ("PILLAR_DVN_INSTANCE_ID", " test-instance"),
+        ("PILLAR_DVN_GATE_CA_FILE", "/etc/pillar/ca.pem\n"),
+    ] {
+        vars.insert(name.into(), padded.into());
+    }
+    let config = DvnGateConfig::from_env(&vars).unwrap();
+    assert_eq!(config.token, "secret");
+    assert_eq!(config.workload_id, "test-workload");
+    assert_eq!(config.instance_id, "test-instance");
+    assert_eq!(config.ca_file.as_deref(), Some("/etc/pillar/ca.pem"));
+    // A newline left in the token is the reason this matters: it is not a valid header value,
+    // so every Gate request would fail to build.
+    assert!(reqwest::header::HeaderValue::from_str(&format!("Bearer {}", config.token)).is_ok());
+    assert!(reqwest::header::HeaderValue::from_str("Bearer secret\n").is_err());
+}

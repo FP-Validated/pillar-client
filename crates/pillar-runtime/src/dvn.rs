@@ -36,10 +36,13 @@ pub(crate) struct DvnGateConfig {
 
 impl DvnGateConfig {
     pub(crate) fn from_env(vars: &HashMap<String, String>) -> Result<Self, String> {
+        // A value mounted from a file or a Secret often carries a trailing newline: it would
+        // pass the emptiness check and then break the bearer header or the identity match.
         let required = |name: &str| {
             vars.get(name)
-                .filter(|value| !value.trim().is_empty())
-                .cloned()
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
                 .ok_or_else(|| format!("{name} is required for mandatory DVN authorization"))
         };
         let environment = match required("LAYERZERO_ENVIRONMENT")?.as_str() {
@@ -61,8 +64,8 @@ impl DvnGateConfig {
                 "PILLAR_DVN_GATE_URL must be an HTTPS origin (HTTP literal loopback only)".into(),
             );
         }
-        let ca_file = vars.get("PILLAR_DVN_GATE_CA_FILE");
-        if ca_file.is_some_and(|path| path.trim().is_empty() || url.scheme() != "https") {
+        let ca_file = vars.get("PILLAR_DVN_GATE_CA_FILE").map(|path| path.trim());
+        if ca_file.is_some_and(|path| path.is_empty() || url.scheme() != "https") {
             return Err("PILLAR_DVN_GATE_CA_FILE must be a nonempty path for an HTTPS Gate".into());
         }
         let verifier = EnvelopeVerifier::new(
@@ -72,7 +75,7 @@ impl DvnGateConfig {
         .map_err(|error| error.to_string())?;
         Ok(Self {
             url,
-            ca_file: ca_file.cloned(),
+            ca_file: ca_file.map(str::to_string),
             token: required("PILLAR_DVN_GATE_TOKEN")?,
             verifier,
             environment,
