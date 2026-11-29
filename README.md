@@ -168,7 +168,9 @@ The image runs as a non-root user, pins its base images by digest, defaults to
 `SERVER_PORT=8080`, and health-checks `GET /ready` with `pillar healthcheck`,
 which exits 0 only on a 200. The runtime stage installs no packages: the CA bundle
 is copied from the digest-pinned builder, and the image has no `curl`. Use `GET /`
-for liveness.
+for liveness. `/ready` includes the Control Gate (see below): while Control is
+unreachable the container turns unhealthy, and a restart cannot clear that, because
+startup needs the Gate too. Do not attach a restart-on-unhealthy policy to it.
 
 ### Source and release images
 
@@ -497,6 +499,16 @@ log line on its own.
   metrics: the loop stays healthy here while
   `pillar_provider_config_refresh_total{result}` and
   `pillar_provider_config_age_seconds` carry the failure.
+- `pillar_dvn_authorizations_total{outcome}` — every signing request that reaches
+  the Control Gate counts once, by `outcome`: `allow`; `deny` (Control refused by
+  policy); `not_ready` (registry not acknowledged, or changed during the call);
+  `facts` (the request could not be built from the verified packet); `gate_error`
+  (transport, HTTP status or response); `invalid_permit` (a permit that did not
+  verify: wrong key, binding, lifetime or superseded). All six render from startup
+  when a Gate is configured. A Pod holding the wrong Gate key is ready and counts
+  `invalid_permit`, so alert on `increase()` of `gate_error`, `invalid_permit` and
+  `not_ready`; `deny` is the policy working. See SECURITY.md,
+  "Gate transport, timing and outcomes".
 - `pillar_signer_errors_total{backend}` — signing and key-fetch failures per
   signer backend
 - `pillar_provider_request_errors_total{chain,kind}` — source-event resolution

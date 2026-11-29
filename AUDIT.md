@@ -114,7 +114,7 @@ exist only through the mandatory DVN Control Gate, `SECURITY.md` "Mandatory DVN 
    This is not a "no 5xx" property: some caller-chosen input still answers 500, as
    upstream does, for example an unavailable chain name, a missing `dvnAddress` on a
    Solana or Stellar destination, a read that misses provider quorum, or a policy
-   refusal or Gate failure (the caller cannot tell those two apart).
+   refusal or Gate failure (also a 500; the body names the stage).
 5. No secret reaches a log, metric, `Debug` output or error body.
 6. No signing effect starts on a permit that has expired (2,000 ms on the monotonic
    clock, or its wall-clock expiry) or been superseded by a newer policy, safety epoch or
@@ -1099,6 +1099,10 @@ this repository. Not covered by that review, and still not covered here: a real 
 or per-chain signature, a fleet rollout, a mixed-version Client and Control, and Control's
 own restore and failover.
 
+`public/release/pre-gate-a` carries Release A on the line without the Gate (merge base
+`36e1408`, the commit before #18), with CI enabled for `release/**` branches (`ef7a8be`).
+It has no Gate and no `PILLAR_DVN_*` contract; nothing else in this guide mentions it.
+
 ### 2026-11-30 follow-up review of this section's subject
 
 Read-only review of the policy code and of #19 to #21, with these results:
@@ -1132,12 +1136,42 @@ Read-only review of the policy code and of #19 to #21, with these results:
   environment-variable contract change (CHANGELOG "Breaking").
 
 Checks run for these changes, on Rust 1.98.1 at the branch described in the pull request:
-`cargo test --locked -p pillar-core -p pillar-runtime dvn` (8 + 45 passed), the full
-`pillar-core` (66 passed) and `pillar-runtime` (834 passed, 15 ignored) suites,
+`cargo test --locked` for `pillar-core` (66 passed), `pillar-runtime` (839 passed, 15 ignored),
+`pillar-signer` (72), `pillar-metrics` (4), `pillar-api` (55) and `pillar-cli` (26),
 `cargo +1.94.1 check --workspace --locked --all-targets` (MSRV), `cargo fmt --all --check`,
-`cargo clippy --workspace --all-targets` with `RUSTFLAGS="-D warnings"`, `cargo audit` and
+`cargo clippy --locked --workspace --all-targets` with `RUSTFLAGS="-D warnings"`, `cargo audit` and
 `cargo deny check` (cargo-audit 0.22.2, cargo-deny 0.20.2, with the ignore above).
 The proxy test stands in for `HTTP_PROXY` with an explicit hostile proxy and the CA test
 only parses a bundle: no TLS handshake against a private CA, no live Gate and no KMS was
 exercised. A policy refusal and a Gate failure both remain HTTP 500, which is a decision for
 the maintainers; see "Gate transport, timing and outcomes" in `SECURITY.md`.
+
+### 2026-11-30 second round
+
+- The refresh-failure log said only that the refresh failed, for a revoked token, an
+  unreachable Control, a rollback and a bad signature alike, and Gate errors dropped the HTTP
+  status and the transport class. Both now name the cause, with fixed strings that contain
+  neither the token nor the Gate's address.
+- Every refusal was logged only as `error_class="internal"` and counted nowhere, so a Pod
+  holding the wrong Gate key, which stays ready, looked like a policy refusal.
+  `pillar_dvn_authorizations_total{outcome}` and a stage log line fix that.
+  `dvn_refusals_name_their_stage_in_the_body_and_are_counted_by_outcome` shows that the
+  response body of each refusal was always a distinct fixed message, which corrects the
+  statement above and in the first round that the caller cannot tell them apart.
+- The rotation text offered `/ready` as evidence that a Pod had the new key. A Pod pinned to
+  the old key can report ready; the text now says what to check instead.
+- The fences (highest policy revision, safety epoch, registry revision) live as long as the
+  process, so restoring Control to an older state strands every running Client. Documented.
+- A permit that ran out while a call queued for KMS made the durable audit arm an attempt
+  before the signer refused it; the attempt stayed `outcome_unknown` and counted against the
+  quota although no backend call happened. Fixed in `sign_effect` and `sign_owned_effect`;
+  `an_expired_permit_refuses_before_arming_a_durable_attempt` armed one attempt per path
+  before the fix and none after.
+- The default KMS admission wait and audit timeout are each as long as a whole permit, the
+  Docker `HEALTHCHECK` follows `/ready` through a Control outage, and `ENV_VAR_NAMES` in
+  `pillar-config` has no consumer and omits `PILLAR_DVN_GATE_CA_FILE`, `PILLAR_AUDIT_*` and the
+  admission and KMS limits. The first two are documented; the list is left for the maintainers.
+- Also closed from the first round: the service's resolver wrapper is held to forwarding the
+  verified token sender, every chain a deployment can serve binds in the Gate roster
+  (`every_chain_a_deployment_can_serve_has_a_gate_binding`), CI jobs have timeouts and clippy
+  runs `--locked`, CONTRIBUTING says what a local run needs, and `release/pre-gate-a` is noted.

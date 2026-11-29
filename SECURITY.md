@@ -382,12 +382,33 @@ after an accepted provider-config change. A failed refresh ends readiness
 immediately and revokes issued permits; an acknowledgement older than 25 seconds ends
 it too. A permit is valid for at most 2,000 ms on the Client's monotonic clock and
 its wall-clock expiry, and may be issued up to 250 ms ahead of the Client's clock.
+Those two seconds run on through the Client's own queueing: the KMS admission wait
+(`PILLAR_ADMISSION_WAIT_MS`, default 2000) and, with durable audit, the attempt write
+(`PILLAR_AUDIT_TIMEOUT_MS`, default 2000) are each as long as the whole permit. A call
+that reaches its backend after the permit ran out fails with `DVN permit expired
+before backend invocation` although Control allowed it. With durable audit, a permit
+already spent when the call reaches the signer is refused before an attempt is armed
+and leaves no `outcome_unknown` record; one that runs out during the attempt write
+still leaves one. The retry is authorized again and is not counted twice against a
+count limit.
 
-A policy refusal, an unreachable Gate, a stale registry, an invalid or expired
-permit and a superseded permit all reach the caller as the same HTTP 500; the reason
-Control gave is deliberately not logged, because it can carry policy facts. Tell them
-apart with `/ready` (503 while the Gate cannot be confirmed) and
-`pillar_background_task_heartbeat_age_seconds{task="dvn_registry_ack"}`.
+Every refusal is HTTP 500, but not with the same body. The response carries a fixed
+message that names the stage: `DVN signing denied by policy`, `DVN registry is not
+acknowledged or is stale`, `DVN Gate HTTP error <status>`, `DVN authorization
+unavailable (timeout|connect|request)`, `Invalid DVN signature`, `DVN permit binding,
+revision or lifetime mismatch`, and so on. On a public signing route
+(`PILLAR_PUBLIC_SIGN_ROUTES=true`) every caller sees that message, so a caller can
+tell a policy refusal from a Gate outage, a stale registry or a key mismatch. Control's
+own reason for a refusal is neither returned nor logged, because it can carry policy
+facts. Operators have `pillar_dvn_authorizations_total{outcome}` (`allow`, `deny`,
+`not_ready`, `facts`, `gate_error`, `invalid_permit`, all rendered from startup) and a
+log line with the stage and a `reason` for every failure, which for a Gate error
+includes the HTTP status or the transport class. The `facts` outcome, where the request
+could not be built from the verified packet, logs only its class, because that error
+can carry provider text. `/ready` answers 503 only while the registry cannot be
+confirmed: a Pod that holds the wrong key reports ready and counts `invalid_permit`.
+Watch `pillar_background_task_heartbeat_age_seconds{task="dvn_registry_ack"}` for the
+registry side.
 
 The registry and permit signatures are verified with `ed25519-dalek` 2.2.0, which uses
 `curve25519-dalek` 4.1.3. RUSTSEC-2026-0620 (2026-11-29) is a scalar-multiplication
@@ -409,12 +430,30 @@ again through Control so that the registry and the policy are resealed under it,
 then roll the new key ID and public key to every Client. Control's own deployment
 guide is authoritative for its steps. An unchanged registry revision is **not**
 evidence that the Client rollout finished, because a content-identical reseal keeps
-the revision and digest: check `/ready` on every Pod.
+the revision and digest, and `/ready` is not either: a Pod still pinned to the old key
+either keeps the registry it already applied and reports ready, or fails its refresh
+and reports not ready (which one depends on whether Control re-sends an unchanged
+revision), and in both cases refuses every permit signed with the new key. Confirm that
+each Pod was restarted with the new key ID and public key, answers `/ready`, and counts
+`allow` rather than `invalid_permit` in `pillar_dvn_authorizations_total`.
 
 `PILLAR_DVN_GATE_TOKEN` and the CA bundle are read once at startup, so a rotation
 takes a restart; Pods authenticate independently, so a rolling restart keeps the
 others signing. When the Gate's server certificate changes issuer, put the old and
 the new CA in the bundle for the overlap.
+
+### Restoring or rebuilding Control
+
+A Client never lowers what it has seen from Control. The highest policy revision and
+safety epoch of any permit it accepted, and the registry revision it applied, are held
+for the life of the process: a permit below either is refused as `DVN permit binding,
+revision or lifetime mismatch`, and a registry with a lower revision, or the same
+revision with another digest, is refused as `rollback or conflicting revision`.
+Restoring Control's database from a backup, or rebuilding it, to a state older than a
+running Client has seen therefore makes that Client refuse every permit until it is
+restarted. Restart the Clients after such a restore, once Control is serving. Whether
+Control re-sends a lower registry to a Client that asks for what follows a higher
+revision is Control's behavior and was not checked from this repository.
 
 ## Durable signing audit (default disabled)
 
