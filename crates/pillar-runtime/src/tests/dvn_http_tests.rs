@@ -92,6 +92,12 @@ impl Drop for GateServer {
     }
 }
 async fn gate(reply: Reply) -> (Arc<DvnGateClient>, GateFixture, GateServer) {
+    gate_with(reply, vec![]).await
+}
+async fn gate_with(
+    reply: Reply,
+    asset_bindings: Vec<pillar_core::dvn::AssetBinding>,
+) -> (Arc<DvnGateClient>, GateFixture, GateServer) {
     let chains = vec![
         "ethereum".to_string(),
         "bsc".to_string(),
@@ -118,7 +124,7 @@ async fn gate(reply: Reply) -> (Arc<DvnGateClient>, GateFixture, GateServer) {
                 address_format: "solana".into(),
             },
         ],
-        asset_bindings: vec![],
+        asset_bindings,
     };
     let state = GateFixture {
         reply: Arc::new(Mutex::new(reply)),
@@ -173,6 +179,34 @@ impl SentEventResolver for PacketResolver {
         _: &LzMessageId,
     ) -> Result<LzSentEvent, AppCoreError> {
         Ok(self.0.clone())
+    }
+}
+/// A packet resolver that also answers the OFT token-sender question, as the EVM resolver does
+/// from a receipt.
+struct SenderResolver {
+    event: LzSentEvent,
+    sender: Option<(String, String)>,
+}
+#[async_trait]
+impl SentEventResolver for SenderResolver {
+    async fn get_lz_sent_event(
+        &self,
+        _: &str,
+        _: &LzMessageId,
+    ) -> Result<LzSentEvent, AppCoreError> {
+        Ok(self.event.clone())
+    }
+    async fn verified_token_sender(
+        &self,
+        _: &LzSentEvent,
+        _: &pillar_core::dvn::AssetBinding,
+    ) -> Result<Option<pillar_core::dvn::TokenSenderEvidence>, AppCoreError> {
+        Ok(self.sender.clone().map(|(address, evidence_digest)| {
+            pillar_core::dvn::TokenSenderEvidence {
+                address,
+                evidence_digest,
+            }
+        }))
     }
 }
 struct NeverInvokedFactory(Arc<AtomicUsize>);
@@ -262,6 +296,14 @@ fn http_app(
     signer: Arc<dyn SignerGetter>,
 ) -> axum::Router {
     let destination = event.lz_message_id.pathway_id.dst_chain_name.clone();
+    http_app_with(policy, Arc::new(PacketResolver(event)), destination, signer)
+}
+fn http_app_with(
+    policy: Arc<DvnGateClient>,
+    resolver: Arc<dyn SentEventResolver>,
+    destination: String,
+    signer: Arc<dyn SignerGetter>,
+) -> axum::Router {
     let app = PillarApp {
         available_chain_names: Arc::new(vec!["ethereum".into(), "bsc".into(), "solana".into()]),
         wallets_by_chain_name: HashMap::from([(
@@ -288,7 +330,7 @@ fn http_app(
                 Arc::new(FixedBuilder) as Arc<dyn HashCallDataBuilder>,
             ),
         ]),
-        sent_event_resolver: Arc::new(PacketResolver(event)),
+        sent_event_resolver: resolver,
         validator: Arc::new(NoopValidator),
         signer_getter: signer,
         signing_policy: policy,
@@ -761,4 +803,81 @@ async fn dvn_uln_v2_receiver_migration_preserves_source_identity_and_payload_has
         hex::encode(Keccak256::digest(&native_payload))
     );
     assert_ne!(subjects[0].payload_hash, subjects[2].payload_hash);
+}
+
+/// The asset-binding branch is where token amount, recipient and sender rules get their facts:
+/// the OFT message is decoded, the recipient is checked against the destination's native width,
+/// and the sender is only ever the receipt-verified one, never inferred.
+#[tokio::test]
+async fn dvn_oft_binding_sends_the_decoded_amount_recipient_and_only_verified_sender_evidence() {
+    let binding = pillar_core::dvn::AssetBinding {
+        id: "oft-test".into(),
+        asset_id: "usde".into(),
+        asset_group: "stable".into(),
+        src_eid: 30101,
+        dst_eid: 30102,
+        src_oapp: format!("0x{}{}", "00".repeat(12), "11".repeat(20)),
+        dst_oapp: format!("0x{}{}", "00".repeat(12), "22".repeat(20)),
+        codec: pillar_core::dvn::AssetCodec::OftV1,
+        shared_decimals: 6,
+    };
+    let recipient = format!("0x{}{}", "00".repeat(12), "44".repeat(20));
+    let sender = format!("0x{}{}", "00".repeat(12), "55".repeat(20));
+    let evidence_digest = "ab".repeat(32);
+    let mut event = packet("ethereum", false);
+    // OFTMsgCodec: sendTo (bytes32) then amountSD (uint64, big endian).
+    event.message = format!("0x{}{:016x}", &recipient[2..], 17_u64);
+    let (gate, state, _server) = gate_with(Reply::Deny, vec![binding]).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let sign = |event: LzSentEvent, sender: Option<(String, String)>| {
+        let router = http_app_with(
+            gate.clone(),
+            Arc::new(SenderResolver {
+                event: event.clone(),
+                sender,
+            }),
+            "bsc".into(),
+            Arc::new(CountSigner(calls.clone())),
+        );
+        async move { post_sign(router, &event, false, false).await.0 }
+    };
+
+    for evidence in [None, Some((sender.clone(), evidence_digest.clone()))] {
+        assert_eq!(
+            sign(event.clone(), evidence).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+    {
+        let subjects = state.subjects.lock().unwrap();
+        assert_eq!(subjects.len(), 2);
+        for subject in subjects.iter() {
+            assert_eq!(subject.asset_binding_id.as_deref(), Some("oft-test"));
+            assert_eq!(subject.token_recipient.as_deref(), Some(recipient.as_str()));
+            assert_eq!(subject.amount_shared_units.as_deref(), Some("17"));
+        }
+        assert_eq!(subjects[0].token_sender, None, "unverified stays unknown");
+        assert_eq!(subjects[1].token_sender.as_deref(), Some(sender.as_str()));
+        assert_eq!(
+            subjects[1].source_evidence_digest,
+            pillar_core::dvn::sha256_hex(
+                format!(
+                    "pillar.dvn-source-evidence/v1\0{}\0{}",
+                    subjects[0].source_evidence_digest, evidence_digest
+                )
+                .as_bytes()
+            ),
+            "the sender evidence is bound into the source evidence"
+        );
+    }
+
+    // A packet the binding's codec cannot read is refused before the Gate is asked.
+    let mut malformed = event.clone();
+    malformed.message = "0x010203".into();
+    assert_eq!(
+        sign(malformed, None).await,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(state.subjects.lock().unwrap().len(), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
