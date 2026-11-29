@@ -1106,12 +1106,15 @@ Read-only review of the policy code and of #19 to #21, with these results:
   change denied signing for up to that long. Fixed;
   `a_published_provider_generation_is_acknowledged_before_the_period_ends` fails without the fix.
 - The refresh loop, rollback and conflict refusal, 204 handling, readiness after a failed
-  refresh, wrong-environment registries and the CA bundle path had no test, and no
-  authorize-level test used an asset binding, so the OFT decode, the recipient width
-  check and the sender-evidence binding ran only in production. Tests added in
-  `dvn_gate_tests.rs`, `dvn/tests.rs` and `dvn_http_tests.rs`.
+  refresh, wrong-environment registries, the 2 MiB response limit, redirect refusal and the
+  CA bundle path had no test, and no authorize-level test used an asset binding, so the OFT
+  decode, the recipient width check and the sender-evidence binding ran only in production.
+  Tests added in `dvn_gate_tests.rs`, `dvn/tests.rs` and `dvn_http_tests.rs`.
 - The Gate had no metric of its own: `dvn_registry_refresh` stamped even when refresh failed.
   `dvn_registry_ack` now ages while the Gate cannot confirm the instance.
+- Gate settings were used untrimmed: a trailing newline from a mounted Secret passed the
+  emptiness check and made the bearer header invalid. Fixed;
+  `trims_the_whitespace_a_mounted_secret_or_file_leaves_on_gate_settings`.
 - Documentation gaps closed: key, token and CA rotation order, the Control wire fixture to
   compare, refresh and readiness timing, `sandbox`/`localnet` cannot start, a required
   environment-variable contract change (CHANGELOG "Breaking").

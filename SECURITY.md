@@ -372,7 +372,9 @@ never sent through an environment proxy, the same rule every other HTTP path use
 any other origin follows `HTTPS_PROXY` and `NO_PROXY`, so a proxy between a Client
 and Control sees the Gate's destination and traffic volume (not the TLS content).
 `PILLAR_DVN_GATE_CA_FILE` replaces the public roots for the Gate only. `sandbox` and
-`localnet` are not accepted environments: the Gate check fails at startup.
+`localnet` are not accepted environments: the Gate check fails at startup. The
+`PILLAR_DVN_*` and `PILLAR_DVN_GATE_CA_FILE` values are trimmed of surrounding
+whitespace, so a trailing newline from a mounted Secret is harmless.
 
 A Client that cannot reach the Gate, or finds no registry revision, does not start.
 While running, the registry is re-read and acknowledged every 10 seconds and at once
