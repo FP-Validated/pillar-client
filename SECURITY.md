@@ -418,14 +418,13 @@ That id is the key of Control's own audit trail, so it is how a signature in thi
 Client's log is tied to the decision that allowed it. The durable signing-attempt audit
 record does not carry it; adding it is a change to that record's schema and was not made.
 
-The registry and permit signatures are verified with `ed25519-dalek` 2.2.0, which uses
-`curve25519-dalek` 4.1.3. RUSTSEC-2026-0620 (2026-11-29) is a scalar-multiplication
-error in that crate's AVX-512 backend, which 4.x compiles in only on a nightly
-compiler. Builds from this repository use stable Rust, the patched 5.1.0 is not
-published yet, and a wrong result could only make a valid signature look invalid,
-which denies signing. The advisory is ignored in `.cargo/audit.toml` and `deny.toml`
-for that reason. If you build on nightly for an AVX-512 CPU, build with
-`--cfg curve25519_dalek_backend="serial"` or on stable.
+The registry and permit signatures are verified with `ed25519-dalek` 3.0.0, which uses
+`curve25519-dalek` 5.1.0. 5.1.0 fixes RUSTSEC-2026-0620 (2026-11-29), a
+scalar-multiplication error in the AVX-512 backend of earlier releases, so `cargo audit`
+and `cargo deny` run with no ignored advisory. The Ed25519 contract the Gate depends on
+(strict verification, non-canonical scalars and small-order keys refused) is pinned in
+`crates/pillar-core/src/dvn/tests.rs` to a signature made by OpenSSL, and the Solana
+program-address derivation, which uses the same point decoder, to the SDK's addresses.
 
 ### Rotating the Gate key, token and CA
 

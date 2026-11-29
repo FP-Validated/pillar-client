@@ -372,3 +372,75 @@ fn the_intent_digest_binds_every_input_and_ignores_only_scope_order_and_the_hex_
     assert!(intent_digest("0xaabb", &[a.clone(), a]).is_err());
     assert!(intent_digest("0x", &[b]).is_err());
 }
+
+/// The Gate's Ed25519 contract, pinned to bytes made by OpenSSL (not by `ed25519-dalek`) for the
+/// seed `[7; 32]`, so that a crypto-library upgrade cannot change what is accepted.
+/// The message is `schema NUL payload`, as `EnvelopeVerifier::verify` builds it.
+const VECTOR_SCHEMA: &str = "pillar.dvn.vector/v1";
+const VECTOR_PAYLOAD: &str = r#"{"vector":"ed25519-wire","revision":1}"#;
+const VECTOR_KEY_HEX: &str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
+const VECTOR_SIGNATURE_HEX: &str = "210d1eb4cc8cf3b091896e0567b8ff71f85ddfd6531022b3220a06077fa884faab2d52fcfb3d1dbdcbf3a32327c513e7042a46e8b6a30c4f9765eb617491360a";
+/// The same signature with `S + L` in place of `S`: it satisfies the group equation but is not
+/// canonical, and must be refused.
+const VECTOR_MALLEATED_SIGNATURE_HEX: &str = "210d1eb4cc8cf3b091896e0567b8ff71f85ddfd6531022b3220a06077fa884fa9801485916a12f15a2909bc605bff2fb042a46e8b6a30c4f9765eb617491361a";
+
+fn vector_envelope(signature_hex: &str) -> SignedEnvelope {
+    SignedEnvelope {
+        key_id: "vector-dvn".into(),
+        payload: STANDARD.encode(VECTOR_PAYLOAD),
+        sha256: sha256_hex(VECTOR_PAYLOAD.as_bytes()),
+        signature: STANDARD.encode(hex::decode(signature_hex).unwrap()),
+    }
+}
+
+fn vector_verifier() -> EnvelopeVerifier {
+    EnvelopeVerifier::new(
+        "vector-dvn".into(),
+        &STANDARD.encode(hex::decode(VECTOR_KEY_HEX).unwrap()),
+    )
+    .unwrap()
+}
+
+#[test]
+fn verifies_a_signature_made_by_an_independent_ed25519_implementation() {
+    let verifier = vector_verifier();
+    let value: serde_json::Value = verifier
+        .verify(&vector_envelope(VECTOR_SIGNATURE_HEX), VECTOR_SCHEMA)
+        .unwrap();
+    assert_eq!(value["vector"], "ed25519-wire");
+    // The signature binds the schema domain and the exact payload bytes.
+    assert!(verifier
+        .verify::<serde_json::Value>(
+            &vector_envelope(VECTOR_SIGNATURE_HEX),
+            "pillar.dvn.other/v1"
+        )
+        .is_err());
+    let mut tampered = vector_envelope(VECTOR_SIGNATURE_HEX);
+    let payload = VECTOR_PAYLOAD.replace("\"revision\":1", "\"revision\":2");
+    tampered.sha256 = sha256_hex(payload.as_bytes());
+    tampered.payload = STANDARD.encode(payload);
+    assert!(verifier
+        .verify::<serde_json::Value>(&tampered, VECTOR_SCHEMA)
+        .is_err());
+}
+
+#[test]
+fn refuses_a_non_canonical_scalar_and_small_order_verification_keys() {
+    assert!(vector_verifier()
+        .verify::<serde_json::Value>(
+            &vector_envelope(VECTOR_MALLEATED_SIGNATURE_HEX),
+            VECTOR_SCHEMA
+        )
+        .is_err());
+    // A small-order key admits signatures that verify for messages its holder never signed, so
+    // the identity and the order-2 point must never become the trusted key.
+    let identity = format!("01{}", "00".repeat(31));
+    let order_two = format!("ec{}7f", "ff".repeat(30));
+    for weak in [identity, order_two] {
+        assert!(EnvelopeVerifier::new(
+            "vector-dvn".into(),
+            &STANDARD.encode(hex::decode(weak).unwrap())
+        )
+        .is_err());
+    }
+}
