@@ -486,7 +486,7 @@ async fn production_reqwest_aptos_v301_and_v302_move_views_match_upstream_wire_s
         "aptos",
         "V302",
         30_101,
-        30_108,
+        108,
         aptos_sender,
         aptos_receiver,
         4,

@@ -417,18 +417,7 @@ where
             && dst_chain_name == "aptos"
             && pathway_extra_u64(sent_event, "dstEid")?
                 >= crate::provider_health::EVM_ENDPOINT_V2_ID_BASE;
-        // The builder names its target by the destination eid, not by the send version: a V302
-        // send to a legacy (EndpointV1) eid is signed over ULN301, as a V301 send to a V2 eid is
-        // over ULN302. The already-signed check and the confirmation floor must come from the
-        // library that is signed. A V2 send follows its receiver's own library instead (GA-382).
-        let aptos_v302_to_v1 = effective_receive_version.is_none()
-            && uln_version == "V302"
-            && dst_chain_name == "aptos"
-            && pathway_extra_u64(sent_event, "dstEid")?
-                < crate::provider_health::EVM_ENDPOINT_V2_ID_BASE;
-        if (uln_version == "V301" && dst_chain_name == "aptos" && !aptos_v301_to_v2)
-            || aptos_v302_to_v1
-        {
+        if uln_version == "V301" && dst_chain_name == "aptos" && !aptos_v301_to_v2 {
             return self
                 .validate_aptos_v301_payload_not_signed_with_quorum(sent_event, verifier_address)
                 .await;

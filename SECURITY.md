@@ -1005,6 +1005,12 @@ operator-side control is named where one exists.
   timeout, and MESSAGE requests for that chain wait out the 2-second admission wait
   (GA-383). Raising `PILLAR_RPC_CHAIN_CONCURRENCY` (up to `PILLAR_RPC_CONCURRENCY`) leaves the
   other requests headroom; rate-limit READ callers at the ingress.
+- Aptos validates a V302 request by its send version and the builder picks its ULN by the
+  destination eid, so a V302 request whose eid is below 30000 (EndpointV1) reads ULN302 state
+  and is signed over ULN301. Upstream does the same, and a recorded upstream capture
+  (`aptos_transport_wire_tests`) validates exactly that shape on ULN302, so aligning the two
+  changes parity and is a product decision (GA-382). Whether an EndpointV2 send can name such
+  an eid on chain was not checked here.
 - Closed here that a dependency would have left open: S3 configuration reads no longer ask
   for a response checksum (`aws-smithy-checksums` trailer panic, L-92); the audit database
   connector computes its own RFC 5929 channel binding, so SCRAM-SHA-256-PLUS is offered
