@@ -994,6 +994,17 @@ operator-side control is named where one exists.
   a chunk-size line, and reqwest gives no hook below the decoder, so a provider that streams
   framing instead of data can spend decoder time up to the request deadline; a shorter cut
   would also cut slow but honest providers (L-98).
+- Parser slots, retained votes and RPC lanes under a slow provider. A provider that sends one
+  body byte every few seconds is not stopped by the five-second no-data limit; it holds the
+  parser slots of its entity (two per chain) until the request deadline (GA-345). Retained
+  JSON votes are capped per entity of a chain (8 MiB), per chain (16 MiB) and per process
+  (64 MiB); one entity name configured on eight or more chains could still fill the process
+  pool while about eight hostile requests are in flight (GA-348). `FairBudget` has no
+  per-request quota, so one READ command whose four target calls are slow holds a chain's whole
+  RPC lane (`PILLAR_RPC_CHAIN_CONCURRENCY`, default 8) for up to the 10-second READ call
+  timeout, and MESSAGE requests for that chain wait out the 2-second admission wait
+  (GA-383). Raising `PILLAR_RPC_CHAIN_CONCURRENCY` (up to `PILLAR_RPC_CONCURRENCY`) leaves the
+  other requests headroom; rate-limit READ callers at the ingress.
 - Closed here that a dependency would have left open: S3 configuration reads no longer ask
   for a response checksum (`aws-smithy-checksums` trailer panic, L-92); the audit database
   connector computes its own RFC 5929 channel binding, so SCRAM-SHA-256-PLUS is offered

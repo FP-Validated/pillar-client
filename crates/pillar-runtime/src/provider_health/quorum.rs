@@ -1523,6 +1523,74 @@ mod tests {
         assert_eq!(order, [0, 1, 3, 2]);
     }
 
+    /// GA-346, GA-363: an attempt is admitted under the entity its plan names, not one inferred
+    /// from the URL it dials. Headers, a query string and the TON v3 endpoint spelling decide
+    /// nothing, so each provider keeps its own `{chain}/{entity}` key instead of falling back to
+    /// the chain-wide one.
+    #[tokio::test(start_paused = true)]
+    async fn every_planned_attempt_is_admitted_under_its_entity() {
+        use futures::StreamExt;
+        let header =
+            |name: &str, value: &str| HashMap::from([(name.to_string(), value.to_string())]);
+        let uris = vec![
+            pillar_config::ProviderUri::UriWithHeaders {
+                uri: "https://keyed.example/rpc".to_string(),
+                headers: header("authorization", "Bearer a"),
+            },
+            pillar_config::ProviderUri::UriWithHeaders {
+                uri: "https://other.example/rpc".to_string(),
+                headers: header("x-api-key", "b"),
+            },
+            pillar_config::ProviderUri::Uri("https://tron.example/jsonrpc?project=a".to_string()),
+            pillar_config::ProviderUri::Uri("https://tron.example/jsonrpc?project=b".to_string()),
+        ];
+        let voters = ["keyed", "other", "project-a", "project-b"]
+            .map(|entity| pillar_config::provider_validation::ProviderVoter {
+                category: "shared_external".to_string(),
+                entity: entity.to_string(),
+            })
+            .to_vec();
+        let config = pillar_config::ProviderConfig::new(uris, voters, any(4)).unwrap();
+        let tracker = ProviderRankTracker::new();
+        let ton_v3_keys = (0..4)
+            .map(|index| {
+                (
+                    index,
+                    format!("ton-v3 {}", provider_rank_key("hoodi", &config.uris[index])),
+                )
+            })
+            .collect::<Vec<_>>();
+        let plans = [
+            plan_dispatch(&tracker, "hoodi", rule(&config))
+                .await
+                .unwrap(),
+            plan_dispatch_for_keys(&tracker, "hoodi", rule(&config), ton_v3_keys)
+                .await
+                .unwrap(),
+        ];
+        for plan in plans {
+            let mut admitted = quorum_requests(plan, |index, _| async move {
+                (index, super::super::rpc_context::provider_key("hoodi"))
+            })
+            .collect::<Vec<_>>()
+            .await;
+            admitted.sort_by_key(|(index, _)| *index);
+            let keys = admitted
+                .into_iter()
+                .map(|(_, key)| key.as_deref().map(str::to_string))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                keys,
+                [
+                    Some("hoodi/keyed".to_string()),
+                    Some("hoodi/other".to_string()),
+                    Some("hoodi/project-a".to_string()),
+                    Some("hoodi/project-b".to_string()),
+                ]
+            );
+        }
+    }
+
     #[tokio::test]
     async fn plan_dispatch_rejects_when_fewer_than_quorum_are_healthy() {
         let tracker = ProviderRankTracker::new();

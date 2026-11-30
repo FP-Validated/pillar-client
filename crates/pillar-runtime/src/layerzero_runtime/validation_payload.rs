@@ -35,6 +35,9 @@ where
                     }) else {
                         return Ok(None);
                     };
+                    if dst_chain_name == "initia" {
+                        ensure_initia_subject(subject)?;
+                    }
                     let result = self
                         .validate_chain_native_payload_not_signed_with_quorum(
                             sent_event,
@@ -414,7 +417,18 @@ where
             && dst_chain_name == "aptos"
             && pathway_extra_u64(sent_event, "dstEid")?
                 >= crate::provider_health::EVM_ENDPOINT_V2_ID_BASE;
-        if uln_version == "V301" && dst_chain_name == "aptos" && !aptos_v301_to_v2 {
+        // The builder names its target by the destination eid, not by the send version: a V302
+        // send to a legacy (EndpointV1) eid is signed over ULN301, as a V301 send to a V2 eid is
+        // over ULN302. The already-signed check and the confirmation floor must come from the
+        // library that is signed. A V2 send follows its receiver's own library instead (GA-382).
+        let aptos_v302_to_v1 = effective_receive_version.is_none()
+            && uln_version == "V302"
+            && dst_chain_name == "aptos"
+            && pathway_extra_u64(sent_event, "dstEid")?
+                < crate::provider_health::EVM_ENDPOINT_V2_ID_BASE;
+        if (uln_version == "V301" && dst_chain_name == "aptos" && !aptos_v301_to_v2)
+            || aptos_v302_to_v1
+        {
             return self
                 .validate_aptos_v301_payload_not_signed_with_quorum(sent_event, verifier_address)
                 .await;
@@ -1229,7 +1243,15 @@ fn initia_bcs_argument(value: &str, argument_type: &str) -> Option<String> {
             encoded
         }
         "address" => {
-            let value = hex::decode(value.trim_start_matches("0x")).ok()?;
+            // A Move address is a number, so `0x0` and `0x1` are addresses; the encoder
+            // needs whole bytes (GA-380).
+            let digits = value.trim_start_matches("0x");
+            let digits = if digits.len() % 2 == 1 {
+                std::borrow::Cow::Owned(format!("0{digits}"))
+            } else {
+                std::borrow::Cow::Borrowed(digits)
+            };
+            let value = hex::decode(digits.as_ref()).ok()?;
             if value.len() > 32 {
                 return None;
             }
@@ -1241,6 +1263,17 @@ fn initia_bcs_argument(value: &str, argument_type: &str) -> Option<String> {
         _ => return None,
     };
     Some(base64::engine::general_purpose::STANDARD.encode(&mut bytes))
+}
+
+/// A `dvnAddress` that cannot be encoded as an Initia Move `address` argument is the caller's
+/// error. Left to the view request it was dropped as a provider that could not answer, which
+/// surfaced as a retryable 500 for every provider (GA-380). The value is not echoed.
+fn ensure_initia_subject(subject: &str) -> Result<(), AppCoreError> {
+    initia_bcs_argument(subject, "address")
+        .map(|_| ())
+        .ok_or_else(|| {
+            AppCoreError::BadRequest("dvnAddress is not a valid initia address".to_string())
+        })
 }
 
 fn encode_uleb128(mut value: usize) -> Vec<u8> {
@@ -1615,5 +1648,102 @@ mod aptos_v301_tests {
         assert!(matches!(first_verdict, PayloadSignedValidity::Signed));
         assert!(matches!(second_verdict, PayloadSignedValidity::Signed));
         assert_eq!(first, second);
+    }
+}
+
+#[cfg(test)]
+mod initia_subject_tests {
+    use super::*;
+    use base64::Engine;
+    use std::sync::Mutex;
+
+    fn address_bytes(value: &str) -> Option<Vec<u8>> {
+        base64::engine::general_purpose::STANDARD
+            .decode(initia_bcs_argument(value, "address")?)
+            .ok()
+    }
+
+    /// GA-380: with no `dvnAddress` the confirmation view is read for the null subject `0x0`.
+    /// A Move address is a number, so an odd count of digits is a valid spelling; the encoder
+    /// refused it and every Initia provider lost its observation.
+    #[test]
+    fn odd_length_move_addresses_encode_as_the_number_they_are() {
+        assert_eq!(address_bytes(CHAIN_NATIVE_NULL_SUBJECT), Some(vec![0; 32]));
+        let mut one = vec![0; 32];
+        one[31] = 1;
+        assert_eq!(address_bytes("0x1"), Some(one));
+        let mut abc = vec![0; 32];
+        abc[30] = 0x0a;
+        abc[31] = 0xbc;
+        assert_eq!(address_bytes("0xabc"), Some(abc));
+        assert_eq!(
+            address_bytes(&format!("0x{}", "ab".repeat(32))),
+            Some(vec![0xab; 32])
+        );
+    }
+
+    #[test]
+    fn text_that_is_not_a_move_address_does_not_encode() {
+        assert_eq!(address_bytes("0xnothex"), None);
+        assert_eq!(address_bytes(&format!("0x{}", "ab".repeat(33))), None);
+        assert_eq!(address_bytes(&format!("0x{}", "1".repeat(65))), None);
+    }
+
+    #[test]
+    fn a_caller_address_initia_cannot_encode_is_a_client_error_that_is_not_echoed() {
+        assert!(ensure_initia_subject("0x1").is_ok());
+        assert!(ensure_initia_subject(CHAIN_NATIVE_NULL_SUBJECT).is_ok());
+        for bad in ["0xnothex".to_string(), format!("0x{}", "ab".repeat(33))] {
+            assert!(
+                matches!(
+                    ensure_initia_subject(&bad),
+                    Err(AppCoreError::BadRequest(message)) if !message.contains(&bad)
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[derive(Clone)]
+    struct Recorder(Arc<Mutex<Vec<Value>>>);
+
+    #[async_trait]
+    impl JsonRpcTransport for Recorder {
+        async fn post_json(
+            &self,
+            _url: String,
+            _headers: HashMap<String, String>,
+            body: Value,
+        ) -> Result<Value, String> {
+            self.0.lock().unwrap().push(body);
+            Ok(json!({ "data": "[\"7\"]" }))
+        }
+
+        async fn get_json(
+            &self,
+            _url: String,
+            _headers: HashMap<String, String>,
+        ) -> Result<Value, String> {
+            Err("unexpected GET".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_null_subject_reaches_an_initia_view_as_a_32_byte_address() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let values = move_view_values(
+            &Recorder(requests.clone()),
+            "initia",
+            "https://initia.example",
+            HashMap::new(),
+            "0x1::msglib::get_verification_confirmations",
+            &[CHAIN_NATIVE_NULL_SUBJECT],
+            &["address"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(values, vec![json!("7")]);
+        let zero = base64::engine::general_purpose::STANDARD.encode([0u8; 32]);
+        assert_eq!(requests.lock().unwrap()[0]["args"], json!([zero]));
     }
 }
