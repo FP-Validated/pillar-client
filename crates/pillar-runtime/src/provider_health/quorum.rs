@@ -20,13 +20,15 @@ const MAX_JSON_QUORUM_CANDIDATE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_JSON_RETAINED_VALUE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_JSON_CHAIN_BYTES: usize = MAX_JSON_QUORUM_CANDIDATE_BYTES / 4;
 const MAX_JSON_ENTITY_BYTES: usize = MAX_JSON_RETAINED_VALUE_BYTES;
-static JSON_QUORUM_BUDGET: LazyLock<JsonQuorumBudget> =
-    LazyLock::new(|| JsonQuorumBudget::new(MAX_JSON_QUORUM_CANDIDATE_BYTES));
+static JSON_QUORUM_BUDGET: LazyLock<JsonQuorumBudget> = LazyLock::new(JsonQuorumBudget::process);
 
 #[derive(Clone)]
 pub(crate) struct JsonQuorumBudget {
     limit: usize,
     used: Arc<Mutex<JsonRetention>>,
+    /// Only the process pool reports what it holds and what it refuses; a budget a test builds
+    /// for itself would otherwise feed the process-wide figures.
+    report: bool,
 }
 
 #[derive(Default)]
@@ -46,6 +48,33 @@ impl JsonQuorumBudget {
         Self {
             limit,
             used: Arc::new(Mutex::new(JsonRetention::default())),
+            report: false,
+        }
+    }
+
+    /// The pool every JSON quorum vote of the process draws on.
+    fn process() -> Self {
+        Self {
+            report: true,
+            ..Self::new(MAX_JSON_QUORUM_CANDIDATE_BYTES)
+        }
+    }
+
+    fn publish(&self, bytes: usize) {
+        if self.report {
+            pillar_metrics::capacity::set_quorum_retained(bytes);
+        }
+    }
+
+    fn refused(&self, scope: pillar_metrics::capacity::RetentionScope) {
+        if self.report {
+            pillar_metrics::capacity::record_quorum_refusal(scope);
+        }
+    }
+
+    fn observed(&self, bytes: usize) {
+        if self.report {
+            pillar_metrics::capacity::record_quorum_candidate(bytes);
         }
     }
 
@@ -67,9 +96,11 @@ impl JsonQuorumBudget {
         let entity = existing
             .and_then(|(_, part)| part.entities.get_key_value(entity))
             .map_or_else(|| Arc::from(entity), |(key, _)| key.clone());
-        if !usage.charge(self.limit, &chain, &entity, bytes) {
+        if let Err(scope) = usage.charge(self.limit, &chain, &entity, bytes) {
+            self.refused(scope);
             return None;
         }
+        self.publish(usage.bytes);
         Some(JsonMemoryLease {
             budget: self.clone(),
             chain,
@@ -91,12 +122,14 @@ impl JsonQuorumBudget {
         if lease.entity.as_ref() != entity {
             return Growth::OtherEntity;
         }
-        if !self
-            .lock()
-            .charge(self.limit, &lease.chain, &lease.entity, bytes - lease.bytes)
+        let mut usage = self.lock();
+        if let Err(scope) =
+            usage.charge(self.limit, &lease.chain, &lease.entity, bytes - lease.bytes)
         {
+            self.refused(scope);
             return Growth::Full;
         }
+        self.publish(usage.bytes);
         lease.bytes = bytes;
         Growth::Fits
     }
@@ -112,24 +145,35 @@ enum Growth {
 }
 
 impl JsonRetention {
-    fn charge(&mut self, limit: usize, chain: &Arc<str>, entity: &Arc<str>, bytes: usize) -> bool {
-        if bytes > limit - self.bytes {
-            return false;
-        }
+    /// Takes `bytes` for `chain` and `entity`, or names the narrowest cap that has no room.
+    fn charge(
+        &mut self,
+        limit: usize,
+        chain: &Arc<str>,
+        entity: &Arc<str>,
+        bytes: usize,
+    ) -> Result<(), pillar_metrics::capacity::RetentionScope> {
+        use pillar_metrics::capacity::RetentionScope;
         let retained = self.chains.get(chain);
         let by_chain = retained.map_or(0, |part| part.bytes);
         let by_entity = retained
             .and_then(|part| part.entities.get(entity))
             .copied()
             .unwrap_or(0);
-        if bytes > MAX_JSON_CHAIN_BYTES - by_chain || bytes > MAX_JSON_ENTITY_BYTES - by_entity {
-            return false;
+        if bytes > MAX_JSON_ENTITY_BYTES - by_entity {
+            return Err(RetentionScope::Entity);
+        }
+        if bytes > MAX_JSON_CHAIN_BYTES - by_chain {
+            return Err(RetentionScope::Chain);
+        }
+        if bytes > limit - self.bytes {
+            return Err(RetentionScope::Process);
         }
         self.bytes += bytes;
         let retained = self.chains.entry(chain.clone()).or_default();
         retained.bytes += bytes;
         *retained.entities.entry(entity.clone()).or_default() += bytes;
-        true
+        Ok(())
     }
 }
 
@@ -160,6 +204,7 @@ impl Drop for JsonMemoryLease {
         if part.bytes == 0 {
             usage.chains.remove(&self.chain);
         }
+        self.budget.publish(usage.bytes);
     }
 }
 
@@ -469,10 +514,12 @@ impl<'a> ExactQuorumAccumulator<'a, Value> {
             .get(&fingerprint)
             .is_none_or(|candidate| candidate.indices.first().is_none_or(|first| index < *first));
         let Some(bytes) = estimate_json_retained_bytes(&value, fingerprint.len()) else {
+            budget.refused(pillar_metrics::capacity::RetentionScope::Value);
             self.withheld_oversized = true;
             self.record_withheld(index, fingerprint);
             return Ok(false);
         };
+        budget.observed(bytes);
         if !replacing {
             self.record(index, Some((fingerprint, value)));
             return Ok(true);
@@ -1062,6 +1109,47 @@ mod tests {
         drop((first, second, independent));
         assert_eq!(budget.used(), 0);
         assert!(budget.reserve("a", "x", MAX_JSON_ENTITY_BYTES).is_some());
+    }
+
+    /// GA-348: the pool is sized from a guess until the sizes of real candidates, how full it
+    /// gets and which cap turns a candidate away are visible.
+    #[test]
+    fn retained_json_votes_are_measured_and_a_refusal_names_its_cap() {
+        let read = |series: &str| -> f64 {
+            pillar_metrics::PillarMetrics::new()
+                .render_prometheus("test", "test")
+                .lines()
+                .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+                .map_or(0.0, |value| value.parse().unwrap())
+        };
+        let candidates = read("pillar_quorum_candidate_bytes_count");
+        let refused = read("pillar_quorum_retention_refused_total{scope=\"entity\"}");
+
+        let config = entity_pool(
+            &[
+                ("shared_external", "e1"),
+                ("shared_external", "e1"),
+                ("shared_external", "e2"),
+            ],
+            any(1),
+        );
+        let mut accumulator = ExactQuorumAccumulator::new(rule(&config), 0..3);
+        let five_mib = Value::String("x".repeat(5 * 1024 * 1024));
+        assert!(accumulator
+            .record_json_result("test-retention", 0, "a".into(), five_mib.clone())
+            .unwrap());
+        // Another answer of the same entity does not fit under its 8 MiB cap.
+        assert!(!accumulator
+            .record_json_result("test-retention", 1, "b".into(), five_mib)
+            .unwrap());
+
+        assert!(read("pillar_quorum_candidate_bytes_count") >= candidates + 2.0);
+        assert!(read("pillar_quorum_retention_refused_total{scope=\"entity\"}") >= refused + 1.0);
+        // The first candidate's lease is held, and the high-water mark never falls below it.
+        assert!(read("pillar_quorum_retained_bytes") >= (5 * 1024 * 1024) as f64);
+        assert!(read("pillar_quorum_retained_bytes_peak") >= (5 * 1024 * 1024) as f64);
+        drop(accumulator);
+        assert!(read("pillar_quorum_retained_bytes_peak") >= (5 * 1024 * 1024) as f64);
     }
 
     #[derive(Clone)]

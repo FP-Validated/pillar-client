@@ -193,24 +193,30 @@ pub(super) async fn response(
         permit.finish(&result);
         result
     });
+    let timer = super::start_body_timer();
     let download = async move {
-        let mut stream = response.bytes_stream();
-        let mut total = 0usize;
-        while let Some(chunk) = next_body_chunk(&mut stream).await? {
-            total = total
-                .checked_add(chunk.len())
-                .filter(|bytes| *bytes <= MAX_WIRE_BYTES)
-                .ok_or_else(|| {
-                    "Projected provider response exceeds 64 MiB wire limit".to_string()
-                })?;
-            for start in (0..chunk.len()).step_by(16 * 1024) {
-                let end = (start + 16 * 1024).min(chunk.len());
-                if sender.send(chunk.slice(start..end)).await.is_err() {
-                    return Ok::<_, String>(());
+        let result = async {
+            let mut stream = response.bytes_stream();
+            let mut total = 0usize;
+            while let Some(chunk) = next_body_chunk(&mut stream).await? {
+                total = total
+                    .checked_add(chunk.len())
+                    .filter(|bytes| *bytes <= MAX_WIRE_BYTES)
+                    .ok_or_else(|| {
+                        "Projected provider response exceeds 64 MiB wire limit".to_string()
+                    })?;
+                for start in (0..chunk.len()).step_by(16 * 1024) {
+                    let end = (start + 16 * 1024).min(chunk.len());
+                    if sender.send(chunk.slice(start..end)).await.is_err() {
+                        return Ok::<_, String>(());
+                    }
                 }
             }
+            Ok(())
         }
-        Ok(())
+        .await;
+        super::finish_body_timer(timer, &result);
+        result
     };
     tokio::select! {
         result = &mut worker => result.map_err(|_| "Provider projection worker failed".to_string())?,
