@@ -481,6 +481,9 @@ async fn production_reqwest_aptos_v301_and_v302_move_views_match_upstream_wire_s
         );
     }
 
+    // The captured V302 header names eid 108 only because the emitter reuses the V301 packet for
+    // its SDK calls. Validation reads ULN302 for it as for any V302 send; the Aptos builder
+    // refuses a V302 packet with an EndpointV1 id, so this is wire-shape evidence only (GA-382).
     let aptos_v302 = run_production_move_validation(
         &fixture,
         "aptos",

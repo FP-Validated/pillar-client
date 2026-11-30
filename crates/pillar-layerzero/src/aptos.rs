@@ -157,6 +157,16 @@ impl AptosUlnPayloadBuilder {
         let uln_send_version = uln_send_version_string(&sent_event.lz_message_id.uln_send_version)?;
         let contracts = self.contracts_for_event(sent_event)?;
         match evm_receive_version_from_dst_eid(dst_eid, &uln_send_version) {
+            // Payload-state validation reads the library the send version names, and the
+            // destination id picks the library signed over. They agree for every send an endpoint
+            // makes; a V302 send carrying an EndpointV1 id would be validated on ULN302 and
+            // signed over ULN301, so it is refused instead (GA-382).
+            ULN_VERSION_V301 if uln_send_version == ULN_VERSION_V302 => {
+                Err(AppCoreError::BadRequest(format!(
+                    "A V302 packet names destination id {dst_eid}, an EndpointV1 id; refusing to \
+                     sign it for the V1 receive library"
+                )))
+            }
             ULN_VERSION_V301 => Ok(contracts.v1_uln_301.clone()),
             ULN_VERSION_V302 => Ok(contracts.uln_302.clone()),
             _ => Err(AppCoreError::Internal("Unsupported UlnVersion".to_string())),

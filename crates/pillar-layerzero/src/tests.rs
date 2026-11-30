@@ -948,6 +948,54 @@ async fn aptos_payload_builder_builds_v3_hash_verify_like_typescript() {
     assert_eq!(result.details["ulnCallData"]["methodName"], "hashPropose");
 }
 
+/// GA-382: the receive library a V3 Aptos request is signed over is named by the destination
+/// endpoint id. Payload-state validation reads the library of the send version, so a V302 send
+/// carrying an EndpointV1 id (below 30000) would be validated on ULN302 and signed over ULN301. No
+/// EndpointV2 send carries such an id; the builder refuses it instead of signing it.
+#[test]
+fn aptos_v3_builder_signs_only_the_library_the_send_version_names() {
+    let builder = aptos_payload_builder();
+    let uln_301 = "0x2222222222222222222222222222222222222222222222222222222222222222";
+    let uln_302 = "0x3333333333333333333333333333333333333333333333333333333333333333";
+    let build = |version: &str, dst_eid: u64| {
+        let mut event = aptos_sent_event();
+        event.lz_message_id.uln_send_version = Value::from(version);
+        event
+            .lz_message_id
+            .pathway_id
+            .extra
+            .insert("dstEid".to_string(), Value::from(dst_eid));
+        builder.build_uln_v3_verify_payload_from_proof(
+            &event,
+            EvmUlnProof {
+                packet_header: "0x01".to_string(),
+                payload_hash: "0x08eed9e984b654cded42042a70953b0e5c143f47cb44b60296d86f5345656887"
+                    .to_string(),
+            },
+            20,
+            1_712_345_678,
+            "108",
+        )
+    };
+    let target = |result: Result<HashCallDataResult, AppCoreError>| {
+        result.unwrap().details["dvnCallData"]["targetContract"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(target(build(ULN_VERSION_V302, 30_108)), uln_302);
+    assert_eq!(target(build(ULN_VERSION_V301, 108)), uln_301);
+    // A V301 send to an EndpointV2 id is validated on ULN302 too (`aptos_v301_to_v2`).
+    assert_eq!(target(build(ULN_VERSION_V301, 30_108)), uln_302);
+    for legacy in [108, 10_108] {
+        let error = build(ULN_VERSION_V302, legacy).unwrap_err();
+        assert!(
+            matches!(&error, AppCoreError::BadRequest(text) if text.contains("EndpointV1")),
+            "V302 to eid {legacy}: {error:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn aptos_payload_builder_rejects_read_v1_without_placeholder_text() {
     let builder = aptos_payload_builder();
