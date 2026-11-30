@@ -1263,3 +1263,51 @@ passed, 15 ignored, 0 failed; the runtime suite alone was run five times, 846 pa
 `provider_config_refresh_failure_logs_the_position_but_not_the_value` failed in three of the
 four runs that reused it; neither failed in the five runs with a fresh directory. Not run: real
 Gate, KMS and chain signing, PostgreSQL durable audit, the container image build.
+
+### 2026-11-30 fourth round
+
+The five product decisions left at the end of the third round were approved as recommended.
+Two recommendations are changes and were made. Three are "keep for now", or depend on a
+measurement or a release that does not exist yet, and were not changed.
+
+Made:
+
+- A public signing route (`PILLAR_PUBLIC_SIGN_ROUTES=true`) answers a policy denial as before and
+  every other DVN policy refusal as `DVN authorization unavailable`; the status stays 500 and the
+  stage stays in `pillar_dvn_authorizations_total{outcome}` and the log.
+  `a_public_signing_route_answers_only_policy_denial_apart_from_an_unavailable_gate` failed on the
+  previous code (`DVN Gate HTTP error 401` where `DVN authorization unavailable` was expected) and
+  passes now; `dvn_refusals_name_their_stage_in_the_body_and_are_counted_by_outcome` still
+  passes unchanged, so a deployment without the switch keeps the stage text. This needed a typed
+  refusal (`AppCoreError::Policy`, `AppError::Policy`), because the stage messages are plain
+  strings and every other 500 must keep its text.
+- `ed25519-dalek` 3.0.0 with `curve25519-dalek` 5.1.0 replaces 2.2.0 with 4.1.3, and the
+  RUSTSEC-2026-0620 entries in `.cargo/audit.toml` and `deny.toml` are gone; `cargo audit` and
+  `cargo deny check` pass without them. The lock file updates four packages (`curve25519-dalek`,
+  `ed25519`, `ed25519-dalek`, `fiat-crypto`) and drops two (`pkcs8` 0.10, `signature` 2);
+  `sha2` 0.11 was already in the graph through `k256`, and `windows-sys` and `getrandom` are
+  re-selected for crates that no longer share an older version. Two tests pin the Gate's
+  Ed25519 contract to a signature made by OpenSSL (valid, other domain, altered payload,
+  non-canonical scalar, identity and order-2 keys); they pass on 2.2.0 and on 3.0.0, which was
+  checked by swapping the lock file back for one run. The Solana program-address tests, which
+  pin SDK addresses behind one to three on-curve rejections, pass on 3.0.0.
+
+Not changed:
+
+- Policy refusal versus Gate failure as one HTTP 500: the recommendation was to keep it until the
+  retry rule of the caller on the LayerZero side is known, and it is not in this repository. The
+  body split above is the only change; 403 and 503 were not introduced.
+- The default KMS admission and audit timeouts: the recommendation was to read the queue-wait p99
+  from operations first, then set values in the deployment values. Neither the metric nor the
+  deployment values are in this repository, so no value was chosen.
+- The Cargo version: the recommendation was to keep 2.7.5 here and decide 3.0.0 in the release
+  pull request, because the image tag, the deployment values and the `pillar-rpc` compatibility
+  note are tied to it.
+
+Checks (Rust 1.98.1, one pass after the last code edit): `cargo fmt --all --check`;
+`RUSTFLAGS="-D warnings" cargo clippy --locked --workspace --all-targets`;
+`cargo test --workspace --locked --no-fail-fast` with a fresh `READ_DOMAIN_ARTIFACT_DIR` (0
+failed; the runtime suite 847 passed, 15 ignored); `cargo +1.94.1 check --workspace --locked
+--all-targets`; `cargo audit`; `cargo deny check`; `check-generated-config-integrity.mjs`;
+`build-acceptance-matrix.mjs --check`. Not run: real Gate, KMS and chain signing, PostgreSQL
+durable audit, the container image build, a nightly or AVX-512 build.

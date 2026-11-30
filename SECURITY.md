@@ -399,8 +399,14 @@ message that names the stage: `DVN signing denied by policy`, `DVN registry is n
 acknowledged or is stale`, `DVN Gate HTTP error <status>`, `DVN authorization
 unavailable (timeout|connect|request)`, `Invalid DVN signature`, `DVN permit binding,
 revision or lifetime mismatch`, and so on. On a public signing route
-(`PILLAR_PUBLIC_SIGN_ROUTES=true`) every caller sees that message, so a caller can
-tell a policy refusal from a Gate outage, a stale registry or a key mismatch. Control's
+(`PILLAR_PUBLIC_SIGN_ROUTES=true`) the caller is anyone who can reach the port, so only
+a policy refusal keeps its message: every other refusal (stale registry, Gate failure
+or rejected token, a permit whose signature or binding does not verify, a request the
+policy could not build from the packet) reads `DVN authorization unavailable`. A caller can still tell
+"Control said no" from "try again later", but not a revoked token, a key mismatch or
+a Control outage from one another. With the switch off every caller has presented a
+bearer token and sees the stage; `PILLAR_API_AUTH_ENABLED=false` alone does not change
+the body, since it is for callers an edge already restricts. Control's
 own reason for a refusal is neither returned nor logged, because it can carry policy
 facts. Operators have `pillar_dvn_authorizations_total{outcome}` (`allow`, `deny`,
 `not_ready`, `facts`, `gate_error`, `invalid_permit`, all rendered from startup) and a
@@ -418,14 +424,13 @@ That id is the key of Control's own audit trail, so it is how a signature in thi
 Client's log is tied to the decision that allowed it. The durable signing-attempt audit
 record does not carry it; adding it is a change to that record's schema and was not made.
 
-The registry and permit signatures are verified with `ed25519-dalek` 2.2.0, which uses
-`curve25519-dalek` 4.1.3. RUSTSEC-2026-0620 (2026-11-29) is a scalar-multiplication
-error in that crate's AVX-512 backend, which 4.x compiles in only on a nightly
-compiler. Builds from this repository use stable Rust, the patched 5.1.0 is not
-published yet, and a wrong result could only make a valid signature look invalid,
-which denies signing. The advisory is ignored in `.cargo/audit.toml` and `deny.toml`
-for that reason. If you build on nightly for an AVX-512 CPU, build with
-`--cfg curve25519_dalek_backend="serial"` or on stable.
+The registry and permit signatures are verified with `ed25519-dalek` 3.0.0, which uses
+`curve25519-dalek` 5.1.0. 5.1.0 fixes RUSTSEC-2026-0620 (2026-11-29), a
+scalar-multiplication error in the AVX-512 backend of earlier releases, so `cargo audit`
+and `cargo deny` run with no ignored advisory. The Ed25519 contract the Gate depends on
+(strict verification, non-canonical scalars and small-order keys refused) is pinned in
+`crates/pillar-core/src/dvn/tests.rs` to a signature made by OpenSSL, and the Solana
+program-address derivation, which uses the same point decoder, to the SDK's addresses.
 
 ### Rotating the Gate key, token and CA
 

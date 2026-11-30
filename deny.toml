@@ -6,10 +6,8 @@ unmaintained = "workspace"
 unsound = "workspace"
 yanked = "warn"
 unused-ignored-advisory = "warn"
-# Keep in step with .cargo/audit.toml, which explains the entry.
-ignore = [
-    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 is wrong only on its nightly-only AVX-512 backend; every build here uses stable Rust; the patched 5.1.0 is not published" },
-]
+# Keep in step with .cargo/audit.toml, which explains the rule for entries.
+ignore = []
 
 [bans]
 multiple-versions = "warn"

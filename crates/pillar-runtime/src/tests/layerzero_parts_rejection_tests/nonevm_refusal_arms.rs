@@ -482,6 +482,10 @@ async fn nonevm_refusal_arms_match_upstream_and_pillar_builder_errors() {
                 ("UnresolvableCommand", 400, reason.as_str())
             }
             AppCoreError::Internal(reason) => ("Internal", 500, reason.as_str()),
+            AppCoreError::Policy { .. } => panic!(
+                "unexpected policy refusal for {}/{}/{}",
+                case.environment, case.chain, case.arm
+            ),
             AppCoreError::Admission(_) => panic!(
                 "unexpected admission error for {}/{}/{}",
                 case.environment, case.chain, case.arm

@@ -470,8 +470,22 @@ pub fn now_ms() -> Result<u64, AppCoreError> {
         .ok_or_else(|| policy_error("DVN clock unavailable"))
 }
 
+/// The message of a refusal by Control itself, as opposed to one about how the decision was
+/// obtained.
+pub const POLICY_DENIED_MESSAGE: &str = "DVN signing denied by policy";
+
 pub fn policy_error(message: &str) -> AppCoreError {
-    AppCoreError::Internal(message.to_string())
+    AppCoreError::Policy {
+        denied: false,
+        message: message.to_string(),
+    }
+}
+
+pub fn policy_denied() -> AppCoreError {
+    AppCoreError::Policy {
+        denied: true,
+        message: POLICY_DENIED_MESSAGE.to_string(),
+    }
 }
 
 #[cfg(test)]

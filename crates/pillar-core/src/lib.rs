@@ -501,6 +501,12 @@ pub enum AppCoreError {
     UnresolvableCommand(String),
     #[error("{0}")]
     Internal(String),
+    /// A refusal by the DVN signing policy, an HTTP 500 like any other. `denied` is true only
+    /// when the Control Gate said no; every other refusal (stale registry, Gate failure, bad or
+    /// mismatched permit, unreadable packet facts) is false. The split exists so a public route
+    /// can answer the first and keep the stage of the rest to itself.
+    #[error("{message}")]
+    Policy { denied: bool, message: String },
     #[error("{0}")]
     Admission(execution::BudgetError),
 }

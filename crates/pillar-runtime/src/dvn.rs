@@ -2,7 +2,7 @@
 use crate::{layerzero_runtime::config::runtime_chain_name_by_endpoint_id, ProviderSnapshotHandle};
 use async_trait::async_trait;
 use pillar_core::dvn::{
-    intent_digest, now_ms, policy_error, sha256_hex, AssetCodec, AuthorizeRequest,
+    intent_digest, now_ms, policy_denied, policy_error, sha256_hex, AssetCodec, AuthorizeRequest,
     AuthorizeResponse, ChainBinding, EnvelopeVerifier, Environment, PermitExpectation,
     RegistrySnapshot, RequestKind, SignedEnvelope, SigningAuthorization, SigningPolicy,
     SigningScope, Subject, VerifiedEnvelope, MAX_ENVELOPE_BYTES, REGISTRY_SCHEMA,
@@ -586,7 +586,7 @@ impl DvnGateClient {
         let AuthorizeResponse::Allow { permit } = response else {
             return Err(Refusal {
                 outcome: Outcome::Deny,
-                error: policy_error("DVN signing denied by policy"),
+                error: policy_denied(),
             });
         };
         if !self.ready().await

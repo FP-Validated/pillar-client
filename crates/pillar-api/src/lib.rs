@@ -178,6 +178,10 @@ pub enum AppError {
     MalformedJson(String),
     #[error("{0}")]
     Internal(String),
+    /// A DVN signing-policy refusal: HTTP 500, as `Internal` was before it had a type of its own.
+    /// See [`pillar_core::AppCoreError::Policy`].
+    #[error("{message}")]
+    Policy { denied: bool, message: String },
     #[error("{0}")]
     Admission(pillar_core::execution::BudgetError),
 }
@@ -194,6 +198,7 @@ impl From<AppCoreError> for AppError {
             AppCoreError::BadRequest(message) => Self::BadRequest(message),
             AppCoreError::UnresolvableCommand(message) => Self::UnresolvableCommand(message),
             AppCoreError::Internal(message) => Self::Internal(message),
+            AppCoreError::Policy { denied, message } => Self::Policy { denied, message },
             AppCoreError::Admission(error) => Self::Admission(error),
         }
     }
@@ -205,14 +210,15 @@ impl IntoResponse for AppError {
             AppError::BadRequest(_) | AppError::UnresolvableCommand(_) => StatusCode::BAD_REQUEST,
             AppError::Http { status, .. } => *status,
             AppError::MalformedJson(_) => StatusCode::BAD_REQUEST,
-            AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            AppError::Internal(_) | AppError::Policy { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::Admission(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let message = match &self {
             AppError::BadRequest(message)
             | AppError::UnresolvableCommand(message)
             | AppError::MalformedJson(message)
-            | AppError::Internal(message) => obfuscate_urls(message),
+            | AppError::Internal(message)
+            | AppError::Policy { message, .. } => obfuscate_urls(message),
             _ => self.to_string(),
         };
         let outcome = if let AppError::Admission(error) = &self {
@@ -257,12 +263,48 @@ impl IntoResponse for AppError {
     }
 }
 
+/// What a public signing route (`PILLAR_PUBLIC_SIGN_ROUTES=true`) answers for every DVN policy
+/// refusal except a denial by Control.
+pub const PUBLIC_POLICY_UNAVAILABLE_MESSAGE: &str = "DVN authorization unavailable";
+
+impl AppError {
+    /// What an anonymous caller of a public signing route may read of this error. A denial by
+    /// Control is the caller's to act on. Which internal stage refused instead (a stale
+    /// registry, a Gate or token failure, a key mismatch, unreadable packet facts) is not, so
+    /// those become one message. The status code is unchanged, and the operator keeps the
+    /// stage in `pillar_dvn_authorizations_total{outcome}` and in the log.
+    fn for_public_caller(self) -> Self {
+        match self {
+            Self::Policy {
+                denied: false,
+                message: _,
+            } => Self::Policy {
+                denied: false,
+                message: PUBLIC_POLICY_UNAVAILABLE_MESSAGE.to_string(),
+            },
+            other => other,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ApiState {
     app: Arc<dyn ServerApp>,
     metrics: Arc<Mutex<PillarMetrics>>,
     image_version: String,
     shutting_down: Arc<AtomicBool>,
+}
+
+impl ApiState {
+    /// The error a signing route returns: [`AppError::for_public_caller`] when the operator has
+    /// opened the signing routes (`PILLAR_PUBLIC_SIGN_ROUTES=true`), the error itself otherwise.
+    fn sign_error(&self, error: AppError) -> AppError {
+        if self.app.public_sign_routes() {
+            error.for_public_caller()
+        } else {
+            error
+        }
+    }
 }
 
 /// Handle used by the server binary to flip readiness to `NOT_READY` the moment
@@ -823,7 +865,11 @@ async fn sign_v1(
             "skipVId is not supported for v1 requests".to_string(),
         ));
     }
-    let body = state.app.sign_request_v1(input).await?;
+    let body = state
+        .app
+        .sign_request_v1(input)
+        .await
+        .map_err(|error| state.sign_error(error))?;
     Ok(Json(ResponseEnvelope {
         status_code: 200,
         body,
@@ -917,7 +963,7 @@ async fn sign_v2(
                 AppError::UnresolvableCommand(_) => "unresolvable_command",
                 AppError::Http { .. } => "http",
                 AppError::MalformedJson(_) => "malformed_json",
-                AppError::Internal(_) => "internal",
+                AppError::Internal(_) | AppError::Policy { .. } => "internal",
                 AppError::Admission(_) => "admission",
             };
             tracing::warn!(
@@ -928,7 +974,7 @@ async fn sign_v2(
                 error_class,
                 "sign request failed"
             );
-            return Err(error);
+            return Err(state.sign_error(error));
         }
     };
     Ok(Json(ResponseEnvelope {

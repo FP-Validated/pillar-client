@@ -66,6 +66,7 @@ impl From<AppCoreError> for RpcError {
         match error {
             AppCoreError::Admission(error) => Self::Admission(error),
             AppCoreError::Internal(error)
+            | AppCoreError::Policy { message: error, .. }
             | AppCoreError::BadRequest(error)
             | AppCoreError::UnresolvableCommand(error) => Self::Remote(error),
         }
