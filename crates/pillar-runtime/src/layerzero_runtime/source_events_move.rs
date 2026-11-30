@@ -1,6 +1,6 @@
 use crate::provider_health::{
-    aptos_provider_uri_parts, initia_provider_uri_parts, BlockConfirmationObservation,
-    BlockConfirmationValidity, JsonRpcTransport,
+    aptos_provider_uri_parts, get_aptos_ledger_json, initia_provider_uri_parts,
+    BlockConfirmationObservation, BlockConfirmationValidity, JsonRpcTransport,
 };
 
 pub(crate) fn move_provider_uri_parts(
@@ -341,6 +341,26 @@ fn move_latest_block_url(chain_name: &str, base: &str) -> String {
     }
 }
 
+/// The latest ledger of a Move chain's provider. An Aptos-family base is the ledger resource
+/// itself, so it is read as the health probe reads it, with the redirect-to-slash retry
+/// (GA-381); Initia appends its own path.
+async fn get_move_latest<T>(
+    transport: &T,
+    chain_name: &str,
+    base: &str,
+    headers: HashMap<String, String>,
+) -> Result<Value, RpcError>
+where
+    T: JsonRpcTransport,
+{
+    let url = move_latest_block_url(chain_name, base);
+    if chain_name == "initia" {
+        transport.get_json_scoped(url, headers).await
+    } else {
+        get_aptos_ledger_json(transport, url, headers).await
+    }
+}
+
 /// `None` when `version` cannot be made into one opaque path segment.
 ///
 /// `version` is PROVIDER-controlled: it is read verbatim out of
@@ -613,9 +633,7 @@ where
         ));
     };
     let latest = super::validation_readiness::readiness_response(
-        transport
-            .get_json_scoped(move_latest_block_url(chain_name, &base), headers)
-            .await,
+        get_move_latest(&transport, chain_name, &base, headers).await,
     )?;
     let current_height = if chain_name == "initia" {
         latest
@@ -788,9 +806,7 @@ pub(crate) async fn observe_move_block_time<T>(
 where
     T: JsonRpcTransport,
 {
-    let response = transport
-        .get_json_scoped(move_latest_block_url(chain_name, &base), headers)
-        .await?;
+    let response = get_move_latest(&transport, chain_name, &base, headers).await?;
     if chain_name == "initia" {
         return response
             .pointer("/block/header/time")
@@ -1275,6 +1291,54 @@ mod tests {
             1_767_323_045
         );
         assert_eq!(calls.lock().unwrap()[0].0, "https://aptos.example");
+    }
+
+    /// GA-381: the latest-ledger read follows the same spelling rule as the health probe. A gateway
+    /// that serves the ledger at `/v1/` and redirects `/v1` made the slashless read a lost vote
+    /// while the probe, which retries with the slash, kept the provider healthy.
+    #[tokio::test]
+    async fn a_slash_terminated_latest_ledger_is_read_after_the_slashless_redirect() {
+        let (transport, calls) = transport(vec![
+            Err("Provider returned HTTP 308 Permanent Redirect".to_string()),
+            Ok(json!({"ledger_timestamp": "1767323045000000"})),
+        ]);
+        assert_eq!(
+            observe_move_block_time(
+                transport,
+                "aptos",
+                "https://gateway.example/v1/".to_string(),
+                HashMap::new(),
+            )
+            .await
+            .unwrap(),
+            1_767_323_045
+        );
+        let urls = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(url, _)| url.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            urls,
+            ["https://gateway.example/v1", "https://gateway.example/v1/"]
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_redirect_retries_the_latest_ledger_with_a_slash() {
+        let (transport, calls) = transport(vec![Err(
+            "Provider returned HTTP 503 Service Unavailable".to_string(),
+        )]);
+        assert!(observe_move_block_time(
+            transport,
+            "aptos",
+            "https://gateway.example/v1/".to_string(),
+            HashMap::new(),
+        )
+        .await
+        .is_err());
+        assert_eq!(calls.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

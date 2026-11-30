@@ -9,17 +9,7 @@ where
     T: JsonRpcTransport,
 {
     let started_at = Instant::now();
-    let result = match transport
-        .get_json_scoped(url.clone(), headers.clone())
-        .await
-    {
-        // A gateway serving the ledger base as `/v1/` redirects `/v1`, and redirects are not
-        // followed; the configured spelling is only known to differ, so the slash is retried.
-        Err(RpcError::Remote(message)) if message.starts_with("Provider returned HTTP 30") => {
-            transport.get_json_scoped(format!("{url}/"), headers).await
-        }
-        other => other,
-    };
+    let result = get_aptos_ledger_json(&transport, url.clone(), headers).await;
     let response = match result {
         Ok(response) => aptos_health_numeric_response(&response).unwrap_or(Value::Null),
         Err(RpcError::Remote(error)) => Value::String(error),
@@ -31,6 +21,30 @@ where
         response,
         Some(started_at.elapsed().as_millis() as u64),
     ))
+}
+
+/// The Aptos-family ledger resource at `url`, read as both health probing and the signing
+/// path's latest-ledger checks need it. A gateway that serves the ledger base as `/v1/`
+/// redirects `/v1`, and redirects are not followed; the configured spelling is only known to
+/// differ, so the slash is retried. One helper keeps the probe and the foreground read judging a
+/// provider by the same effective URL (GA-381).
+pub(crate) async fn get_aptos_ledger_json<T>(
+    transport: &T,
+    url: String,
+    headers: HashMap<String, String>,
+) -> Result<Value, RpcError>
+where
+    T: JsonRpcTransport,
+{
+    match transport
+        .get_json_scoped(url.clone(), headers.clone())
+        .await
+    {
+        Err(RpcError::Remote(message)) if message.starts_with("Provider returned HTTP 30") => {
+            transport.get_json_scoped(format!("{url}/"), headers).await
+        }
+        other => other,
+    }
 }
 
 pub(crate) async fn probe_aptos_indexer_provider_health<T>(
