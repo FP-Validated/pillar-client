@@ -1022,6 +1022,29 @@ operator-side control is named where one exists.
   fetched at most once a second and dropped after a KMS 401 (I-37); executable-sourced GCP
   credentials are refused at start (I-12).
 
+### Capacity measurements
+
+Three limits above are set from a guess until a deployment shows what its traffic needs. These
+series (README, Metrics) are what to read before changing any of them. They are recorded in
+process, reset on restart, and carry a configured chain or a closed label, never a request.
+
+- Body time and parser slots (GA-345): `pillar_provider_body_seconds{chain,outcome}`. The
+  five-second no-data limit does not bound a body that keeps trickling; only the RPC timeout
+  does. Read the `ok` quantiles per chain, and the `stalled` and `cancelled` counts, before
+  capping total body time: a cap under an honest chain's tail refuses its answers. The
+  `parser` rows of `pillar_admission_*` show whether the slots themselves run out.
+- Retention pool (GA-348): `pillar_quorum_candidate_bytes`, `pillar_quorum_retained_bytes`,
+  `pillar_quorum_retained_bytes_peak` and `pillar_quorum_retention_refused_total{scope}`. A
+  candidate's size is its estimated retained memory, not its wire bytes. A refusal under
+  `entity` or `chain` means that share is too small for real answers or one provider is
+  filling it; under `process`, the pool is; under `value`, an answer is over the per-value
+  limit.
+- RPC lanes (GA-383): `pillar_rpc_lane_active_peak{lane}` against the lane limit,
+  `pillar_rpc_lane_read_active_peak{lane}` for how much of it READ target calls took, and
+  `pillar_rpc_lane_refused_total{lane,reason}` for callers turned away. A per-request quota
+  needs all three together: a lane that never reaches its limit, or never turns a caller
+  away, needs none.
+
 ### Other known gaps
 
 - `crates/pillar-layerzero/tests/gasolina_parity/ton_dvn_verify.json` holds, for

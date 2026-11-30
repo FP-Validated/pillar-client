@@ -92,6 +92,8 @@ struct Waiter {
 struct Lane {
     active: usize,
     limit: usize,
+    /// The most permits the lane has held at once since the budget was built.
+    peak: usize,
     queue: VecDeque<Arc<Waiter>>,
 }
 struct State {
@@ -118,6 +120,8 @@ pub struct FairBudget(Arc<Shared>);
 pub struct BudgetSnapshot {
     pub lane: String,
     pub active: usize,
+    /// The most permits this lane has held at once since the budget was built.
+    pub peak_active: usize,
     pub waiting: usize,
     pub started: u64,
     pub outcomes: [u64; 9],
@@ -192,6 +196,7 @@ impl FairBudget {
                     .map(|_| Lane {
                         active: 0,
                         limit: limits.per_lane,
+                        peak: 0,
                         queue: VecDeque::new(),
                     })
                     .collect(),
@@ -358,6 +363,7 @@ impl FairBudget {
     fn grant(&self, state: &mut State, index: usize, waiter: &Waiter) {
         state.active += 1;
         state.lanes[index].active += 1;
+        state.lanes[index].peak = state.lanes[index].peak.max(state.lanes[index].active);
         if let Some(key) = &waiter.resource {
             *state.resource_active.entry(key.clone()).or_default() += 1;
             if self.0.lane_resource_limit.is_some() {
@@ -477,6 +483,7 @@ impl FairBudget {
             .map(|(i, name)| BudgetSnapshot {
                 lane: name.clone(),
                 active: state.lanes[i].active,
+                peak_active: state.lanes[i].peak,
                 waiting: state.lanes[i].queue.len(),
                 started: self.0.started[i].load(Ordering::Relaxed),
                 outcomes: std::array::from_fn(|j| self.0.outcomes[i][j].load(Ordering::Relaxed)),

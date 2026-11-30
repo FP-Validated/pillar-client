@@ -545,6 +545,8 @@ async fn limited_rpc<T, F: Future<Output = Result<T, String>>>(
     future: F,
 ) -> Result<T, RpcError> {
     use pillar_core::execution::{current, within_deadline, Outcome};
+    // Declared before the permit, so the permit is released first.
+    let mut _read_lane = None;
     let mut permit = match current()
         .and_then(|ctx| ctx.resources.map(|resources| (resources, ctx.source_chain)))
     {
@@ -562,13 +564,16 @@ async fn limited_rpc<T, F: Future<Output = Result<T, String>>>(
             } else {
                 super::rpc_context::provider_key(chain)
             };
-            Some(
-                resources
-                    .rpc
-                    .acquire_for(lane, Some(resource.as_deref().unwrap_or(chain)))
-                    .await
-                    .map_err(RpcError::Admission)?,
-            )
+            let acquired = resources
+                .rpc
+                .acquire_for(lane, Some(resource.as_deref().unwrap_or(chain)))
+                .await
+                .map_err(RpcError::Admission)?;
+            // A READ target call's permits are counted apart, so what fills a lane can be told.
+            if lane != "background" && super::rpc_context::in_read_target_scope() {
+                _read_lane = Some(pillar_metrics::capacity::enter_read_lane(lane));
+            }
+            Some(acquired)
         }
         None => None,
     };
@@ -994,23 +999,50 @@ async fn bounded_response_bytes_with_limit(
     {
         return Err(format!("Provider JSON response exceeds {limit} byte limit"));
     }
-    let mut bytes = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = next_body_chunk(&mut stream).await? {
-        if limit == MAX_JSON_RESPONSE_BYTES {
-            extend_bounded_json(&mut bytes, &chunk)?;
-        } else {
-            if bytes
-                .len()
-                .checked_add(chunk.len())
-                .is_none_or(|len| len > limit)
-            {
-                return Err(format!("Provider JSON response exceeds {limit} byte limit"));
+    let timer = start_body_timer();
+    let result = async move {
+        let mut bytes = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = next_body_chunk(&mut stream).await? {
+            if limit == MAX_JSON_RESPONSE_BYTES {
+                extend_bounded_json(&mut bytes, &chunk)?;
+            } else {
+                if bytes
+                    .len()
+                    .checked_add(chunk.len())
+                    .is_none_or(|len| len > limit)
+                {
+                    return Err(format!("Provider JSON response exceeds {limit} byte limit"));
+                }
+                bytes.extend_from_slice(&chunk);
             }
-            bytes.extend_from_slice(&chunk);
         }
+        Ok(bytes)
     }
-    Ok(bytes)
+    .await;
+    finish_body_timer(timer, &result);
+    result
+}
+
+const BODY_STALLED: &str = "Provider response body stalled";
+
+/// Starts timing a provider response body under the chain the read belongs to. The timer records
+/// a read that is dropped before it ends, such as one the RPC timeout cuts off, as cancelled.
+fn start_body_timer() -> pillar_metrics::capacity::ProviderBodyTimer {
+    let chain = super::rpc_context::rpc_target();
+    pillar_metrics::capacity::ProviderBodyTimer::start(chain.as_deref().unwrap_or("unscoped"))
+}
+
+fn finish_body_timer<T>(
+    timer: pillar_metrics::capacity::ProviderBodyTimer,
+    result: &Result<T, String>,
+) {
+    use pillar_metrics::capacity::BodyOutcome;
+    timer.finish(match result {
+        Ok(_) => BodyOutcome::Ok,
+        Err(error) if error == BODY_STALLED => BodyOutcome::Stalled,
+        Err(_) => BodyOutcome::Error,
+    });
 }
 
 /// Bound waits for actual body data, including when the HTTP decoder needs more
@@ -1028,7 +1060,7 @@ async fn next_body_chunk(
         Ok(None)
     })
     .await
-    .map_err(|_| "Provider response body stalled".to_string())?
+    .map_err(|_| BODY_STALLED.to_string())?
 }
 
 pub(crate) fn json_parser_local_error(error: &str) -> Option<RpcError> {
@@ -1453,6 +1485,226 @@ mod tests {
         assert_eq!(
             next_body_chunk(&mut stream).await,
             Err("Provider response body stalled".into())
+        );
+    }
+
+    fn capacity_text() -> String {
+        pillar_metrics::PillarMetrics::new().render_prometheus("test", "test")
+    }
+
+    /// The value of the exposition line that starts with `series`; the capacity families are
+    /// process-wide, so a test reads only the series its own label names.
+    fn sample(text: &str, series: &str) -> f64 {
+        text.lines()
+            .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+            .unwrap_or_else(|| panic!("no series {series}\n{text}"))
+            .parse()
+            .unwrap()
+    }
+
+    fn response_of(
+        body: impl futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static,
+    ) -> reqwest::Response {
+        reqwest::Response::from(http::Response::new(reqwest::Body::wrap_stream(body)))
+    }
+
+    /// GA-345: a body is read while its parser slot is held, so how long honest providers take to
+    /// send one is what any cap on that time has to be set from.
+    #[tokio::test(start_paused = true)]
+    async fn provider_body_time_is_recorded_by_chain_and_outcome() {
+        use super::super::rpc_context::rpc_scope;
+        let ok = futures::stream::unfold(0usize, |step| async move {
+            let chunk: &'static str = ["[1,", " 2,", " 3]"].get(step)?;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Some((Ok(bytes::Bytes::from_static(chunk.as_bytes())), step + 1))
+        });
+        let value = rpc_scope("test-body-ok", bounded_json_response(response_of(ok)))
+            .await
+            .unwrap();
+        assert_eq!(value, json!([1, 2, 3]));
+
+        let stalled = futures::stream::iter([Ok(bytes::Bytes::from_static(b"[1,"))])
+            .chain(futures::stream::pending());
+        let error = rpc_scope(
+            "test-body-stalled",
+            bounded_json_response(response_of(stalled)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "Provider response body stalled");
+
+        let oversized =
+            futures::stream::iter((0..5).map(|_| Ok(bytes::Bytes::from(vec![b' '; 1024 * 1024]))));
+        let error = rpc_scope(
+            "test-body-error",
+            bounded_json_response(response_of(oversized)),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("exceeds"), "{error}");
+
+        let text = capacity_text();
+        let series = |chain: &str, outcome: &str, suffix: &str| {
+            format!(
+                "pillar_provider_body_seconds_{suffix}{{chain=\"{chain}\",outcome=\"{outcome}\""
+            )
+        };
+        assert_eq!(
+            sample(
+                &text,
+                &format!("{}}}", series("test-body-ok", "ok", "count"))
+            ),
+            1.0
+        );
+        // Three two-second chunks: past the 5 s bucket, within the 10 s one.
+        let bucket = |le: &str| {
+            format!("pillar_provider_body_seconds_bucket{{chain=\"test-body-ok\",le=\"{le}\",outcome=\"ok\"}}")
+        };
+        assert_eq!(sample(&text, &bucket("5")), 0.0);
+        assert_eq!(sample(&text, &bucket("10")), 1.0);
+        for (chain, outcome) in [
+            ("test-body-stalled", "stalled"),
+            ("test-body-error", "error"),
+        ] {
+            assert_eq!(
+                sample(&text, &format!("{}}}", series(chain, outcome, "count"))),
+                1.0,
+                "{chain}"
+            );
+        }
+    }
+
+    /// The projected block path streams its body to a blocking parser, a separate read loop. A
+    /// paused clock does not advance while a blocking task runs, so this one uses real time.
+    #[tokio::test]
+    async fn a_projected_body_is_timed_like_any_other() {
+        use super::super::rpc_context::rpc_scope;
+        let body = futures::stream::unfold(0usize, |step| async move {
+            let chunk: &'static str = [
+                r#"{"jsonrpc":"2.0","id":1,"#,
+                r#""result":{"number":"0x10","#,
+                r#""hash":"0xab"}}"#,
+            ]
+            .get(step)?;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            Some((Ok(bytes::Bytes::from_static(chunk.as_bytes())), step + 1))
+        });
+        let node = projection::for_post(&json!({"method": "eth_getBlockByNumber"})).unwrap();
+        let value = rpc_scope(
+            "test-body-projected",
+            projection::response(response_of(body), node),
+        )
+        .await
+        .unwrap();
+        assert_eq!(value["result"]["number"], "0x10");
+        let text = capacity_text();
+        assert_eq!(
+            sample(
+                &text,
+                "pillar_provider_body_seconds_count{chain=\"test-body-projected\",outcome=\"ok\"}"
+            ),
+            1.0
+        );
+        // Three 40 ms chunks: inside the 1 s bucket.
+        assert_eq!(
+            sample(
+                &text,
+                "pillar_provider_body_seconds_bucket{chain=\"test-body-projected\",le=\"1\",outcome=\"ok\"}"
+            ),
+            1.0
+        );
+    }
+
+    fn lane_resources(lane: &str) -> Arc<pillar_core::execution::ExecutionResources> {
+        use pillar_core::execution::{BudgetLimits, ExecutionResources, FairBudget};
+        let budget = || {
+            FairBudget::new(
+                vec![lane.to_string(), "background".to_string()],
+                BudgetLimits {
+                    active: 8,
+                    per_lane: 4,
+                    waiting: 8,
+                    per_lane_waiting: 2,
+                    wait: Duration::from_secs(1),
+                },
+            )
+            .unwrap()
+        };
+        Arc::new(ExecutionResources {
+            signing: budget(),
+            rpc: budget(),
+            kms: budget(),
+            parser: budget(),
+        })
+    }
+
+    /// GA-383: READ target calls take their lane's permits like every other call, so the lane
+    /// total alone cannot say whether READ is what fills it.
+    #[tokio::test]
+    async fn read_target_calls_are_told_apart_in_their_rpc_lane() {
+        use super::super::rpc_context::read_target_scope;
+        let lane = "test-read-share";
+        let resources = lane_resources(lane);
+        let mut context = pillar_core::execution::RequestContext::new(Duration::from_secs(5));
+        context.resources = Some(resources.clone());
+        context.source_chain = Some(Arc::from(lane));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let hold = |barrier: Arc<tokio::sync::Barrier>| async move {
+            barrier.wait().await;
+            Ok::<_, String>(())
+        };
+        context
+            .scope(async {
+                // A call that is not a READ target call, alone: the lane fills, READ does not.
+                limited_rpc(lane, async { Ok::<_, String>(()) })
+                    .await
+                    .unwrap();
+                let mut metrics = pillar_metrics::PillarMetrics::new();
+                metrics.attach_execution(resources.clone());
+                let before = metrics.render_prometheus("test", "test");
+                assert_eq!(
+                    sample(
+                        &before,
+                        &format!("pillar_rpc_lane_active_peak{{lane=\"{lane}\"}}")
+                    ),
+                    1.0
+                );
+                assert_eq!(
+                    sample(
+                        &before,
+                        &format!("pillar_rpc_lane_read_active_peak{{lane=\"{lane}\"}}")
+                    ),
+                    0.0
+                );
+                // A READ target call and another call hold the lane together.
+                let (read, other) = tokio::join!(
+                    read_target_scope(limited_rpc(lane, hold(barrier.clone()))),
+                    limited_rpc(lane, hold(barrier.clone())),
+                );
+                read.unwrap();
+                other.unwrap();
+            })
+            .await;
+        let mut metrics = pillar_metrics::PillarMetrics::new();
+        metrics.attach_execution(resources);
+        let text = metrics.render_prometheus("test", "test");
+        assert_eq!(
+            sample(
+                &text,
+                &format!("pillar_rpc_lane_active_peak{{lane=\"{lane}\"}}")
+            ),
+            2.0
+        );
+        assert_eq!(
+            sample(
+                &text,
+                &format!("pillar_rpc_lane_read_active_peak{{lane=\"{lane}\"}}")
+            ),
+            1.0
+        );
+        assert_eq!(
+            sample(&text, &format!("pillar_rpc_lane_active{{lane=\"{lane}\"}}")),
+            0.0
         );
     }
 

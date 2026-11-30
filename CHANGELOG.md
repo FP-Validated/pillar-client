@@ -127,6 +127,16 @@ The submission IDs that the earlier lists above leave out, checked against this 
 - GA-381 (L-10): the latest-ledger read of Aptos and Movement keeps the redirect-to-slash retry that the provider health probe already had. A gateway that serves `/v1/` and redirects `/v1` made the foreground read (source confirmation depth, destination expiration) a lost vote while the probe, which retries, reported the provider healthy. Both now go through `get_aptos_ledger_json`.
 - GA-382 (I-03): an Aptos V302 packet that names an EndpointV1 destination id (below 30000, such as 108 or 10108) is refused with HTTP 400 before anything is signed. Payload-state validation reads the library the send version names (ULN302) while the builder picks the library to sign over from the destination id (ULN301), so such a request was validated on one library and signed over the other. EndpointV2 sends name EndpointV2 ids (the recorded mainnet V302 send to Aptos names 30108) and no recorded flow carries an EndpointV1 id on a V302 packet, so no known flow is affected. A V301 packet to an EndpointV1 id still signs over ULN301 and a V301 packet to an EndpointV2 id still validates and signs over ULN302.
 
+### Capacity measurements (GA-345, GA-348, GA-383)
+
+New metric families, so the limits those findings left open can be set from what a deployment shows. No limit and no behaviour changes. Labels are a configured chain or a closed set; none is keyed by a request, address or provider URL. Counts and peaks are per process and reset on restart.
+
+- `pillar_provider_body_seconds{chain,outcome}` (histogram): seconds from the first read of a provider response body to its end, by `ok`, `stalled`, `error` or `cancelled`. The five-second no-data limit does not bound a body that keeps trickling, so this is the figure a total-time cap has to be set from. Both read loops are timed, the buffered one and the projected block one that streams to a blocking parser.
+- `pillar_quorum_candidate_bytes` (histogram), `pillar_quorum_retained_bytes`, `pillar_quorum_retained_bytes_peak` and `pillar_quorum_retention_refused_total{scope}` with `scope` one of `value`, `entity`, `chain`, `process`: the estimated retained size of each provider JSON answer, the process pool's occupancy now and at its highest, and which cap turned a candidate away. Refusals are attributed to the narrowest cap that had no room.
+- `pillar_rpc_lane_active{lane}`, `pillar_rpc_lane_active_peak{lane}`, `pillar_rpc_lane_read_active_peak{lane}` and `pillar_rpc_lane_refused_total{lane,reason}`: per RPC lane, permits held now, the most held at once, the most held at once by READ target calls, and admissions turned away (`wait_expired`, `overloaded`). `pillar_admission_*{budget="rpc"}` adds every lane together.
+- `pillar_core::execution::BudgetSnapshot` gains `peak_active`; the new `pillar_metrics::capacity` module holds the process-wide recorders (`publish = false` crates).
+- README's metric list now names the `parser` budget of `pillar_admission_*`, which was already exported.
+
 ### Changed
 
 - `RuntimeAppValidator` Solana payload checks fetch eight accounts (the endpoint `PayloadHash` is the eighth).

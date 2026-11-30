@@ -4,6 +4,7 @@ use pillar_core::{SignStageObserver, SignStageStatus};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+pub mod capacity;
 mod http_accounting;
 mod primitives;
 pub use http_accounting::{normalized_method, HttpOutcomeGuard};
@@ -398,6 +399,11 @@ impl PillarMetrics {
                 }
             }
         }
+        let rpc_lanes = self
+            .execution
+            .as_ref()
+            .map(|resources| resources.rpc.snapshot());
+        lines.extend(capacity::render(rpc_lanes.as_deref()));
         lines.extend(self.sign_stage_duration_seconds.render());
         lines.extend(self.provider_config_refresh_total.render());
         lines.extend(self.provider_single_entity_chains.render());
@@ -493,5 +499,57 @@ mod tests {
             );
         }
         assert!(!text.contains("caller-chosen"));
+    }
+
+    fn lane_budget(lanes: &[&str]) -> pillar_core::execution::FairBudget {
+        pillar_core::execution::FairBudget::new(
+            lanes.iter().map(|lane| lane.to_string()).collect(),
+            pillar_core::execution::BudgetLimits {
+                active: 8,
+                per_lane: 3,
+                waiting: 8,
+                per_lane_waiting: 2,
+                wait: std::time::Duration::from_millis(50),
+            },
+        )
+        .unwrap()
+    }
+
+    /// GA-383: whether one chain's RPC lane reaches its cap, and whether callers are turned away
+    /// at it, has to be visible per lane. The budget-wide gauges add every chain together.
+    #[tokio::test(start_paused = true)]
+    async fn rpc_lane_occupancy_peaks_and_refusals_render_per_lane() {
+        let rpc = lane_budget(&["ethereum", "background"]);
+        let mut metrics = PillarMetrics::new();
+        metrics.attach_execution(std::sync::Arc::new(
+            pillar_core::execution::ExecutionResources {
+                signing: lane_budget(&["ethereum", "background"]),
+                rpc: rpc.clone(),
+                kms: lane_budget(&["ethereum", "background"]),
+                parser: lane_budget(&["ethereum", "background"]),
+            },
+        ));
+        let held = [
+            rpc.acquire("ethereum").await.unwrap(),
+            rpc.acquire("ethereum").await.unwrap(),
+            rpc.acquire("ethereum").await.unwrap(),
+        ];
+        // The lane is full: the fourth caller waits out the admission wait and is refused.
+        assert!(rpc.acquire("ethereum").await.is_err());
+        let mut held = held.into_iter();
+        drop((held.next(), held.next()));
+
+        let text = metrics.render_prometheus("mainnet", "test-version");
+        for line in [
+            "pillar_rpc_lane_active{lane=\"ethereum\"} 1\n",
+            "pillar_rpc_lane_active_peak{lane=\"ethereum\"} 3\n",
+            "pillar_rpc_lane_active{lane=\"background\"} 0\n",
+            "pillar_rpc_lane_active_peak{lane=\"background\"} 0\n",
+            "pillar_rpc_lane_refused_total{lane=\"ethereum\",reason=\"wait_expired\"} 1\n",
+            "pillar_rpc_lane_refused_total{lane=\"ethereum\",reason=\"overloaded\"} 0\n",
+            "pillar_rpc_lane_refused_total{lane=\"background\",reason=\"wait_expired\"} 0\n",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
     }
 }

@@ -538,9 +538,29 @@ log line on its own.
   `pillar_admission_started_total{budget}` and
   `pillar_admission_total{budget,outcome}` for the `sign`, `rpc`, `kms` and `parser`
   (JSON parse slots) budgets, plus `pillar_kms_hedge_skipped_total` for speculative KMS
-  calls skipped without waiting (see SECURITY.md, Admission). The label is the budget only,
-  not the chain, lane or provider entity, and no family records how long an admission wait or
-  a provider response body took.
+  calls skipped without waiting (see SECURITY.md, Admission). These carry the budget only,
+  not the chain, lane or provider entity.
+- Capacity measurements for setting the limits those budgets enforce (see SECURITY.md,
+  Capacity measurements). Labels are a configured chain or a closed set, never a request,
+  address or provider URL:
+  - `pillar_provider_body_seconds{chain,outcome}` (histogram) — seconds from the first read
+    of a provider response body to its end, with `outcome` one of `ok`, `stalled` (no data
+    within the idle limit), `error` (transport failure or size limit) and `cancelled` (the
+    read was abandoned: the RPC timeout, a dropped request, or a parser that refused the
+    body first). A JSON parser slot is held for this long. A read outside any chain's scope
+    is `unscoped`, and a chain past 256 series is recorded as `other`.
+  - `pillar_quorum_candidate_bytes` (histogram), `pillar_quorum_retained_bytes`,
+    `pillar_quorum_retained_bytes_peak` and
+    `pillar_quorum_retention_refused_total{scope}` — the estimated size of each provider
+    JSON answer entering a quorum vote, what the process retains for open votes now and at
+    its highest since start, and the candidates turned away by the cap that refused them:
+    `value`, `entity`, `chain` or `process`. All four scopes render at zero from the start.
+  - `pillar_rpc_lane_active{lane}`, `pillar_rpc_lane_active_peak{lane}`,
+    `pillar_rpc_lane_read_active_peak{lane}` and
+    `pillar_rpc_lane_refused_total{lane,reason}` — per RPC lane (the configured chains plus
+    `background` and `extra_context`): permits held now, the most held at once since start,
+    the most held at once by READ target calls, and admissions turned away
+    (`wait_expired`, `overloaded`).
 
 ## Development
 
