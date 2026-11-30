@@ -536,9 +536,11 @@ log line on its own.
   and retained-evidence capacity
 - `pillar_admission_active{budget}`, `pillar_admission_waiting{budget}`,
   `pillar_admission_started_total{budget}` and
-  `pillar_admission_total{budget,outcome}` for the `sign`, `rpc` and `kms`
-  budgets, plus `pillar_kms_hedge_skipped_total` for speculative KMS calls
-  skipped without waiting (see SECURITY.md, Admission)
+  `pillar_admission_total{budget,outcome}` for the `sign`, `rpc`, `kms` and `parser`
+  (JSON parse slots) budgets, plus `pillar_kms_hedge_skipped_total` for speculative KMS
+  calls skipped without waiting (see SECURITY.md, Admission). The label is the budget only,
+  not the chain, lane or provider entity, and no family records how long an admission wait or
+  a provider response body took.
 
 ## Development
 
