@@ -453,62 +453,42 @@ fn run_child(test: &str, variable: &str, value: &str) -> std::process::Output {
 
 const PARSER_CHILD: &str = "PILLAR_M25_PARSER_CHILD";
 const PARSER_TEST: &str =
-    "tests::m22_m25_remediation_e2e::m25_the_replaced_parser_overflows_where_the_new_one_refuses";
+    "tests::m22_m25_remediation_e2e::m25_the_pillar_parser_refuses_instead_of_overflowing";
 
-/// M-25, pre-fix discriminator: on one 1 MiB thread, `serde_json`'s own `Value` parse of a
-/// 16-level token document (2,159 nested containers) overflows the stack and aborts the
-/// process, while `pillar_core::json` refuses the same bytes at the first token. Each
-/// runs in its own child, so the abort is observed rather than suffered.
+/// M-25: on one 1 MiB thread, `pillar_core::json` refuses a 16-level token document
+/// (2,159 nested containers) at the first token instead of recursing into it. It runs
+/// in its own child so that a stack overflow shows as a failed exit, not a dead test
+/// process. Stock `serde_json::Value` aborted on this input until RUSTSEC-2026-0650 was
+/// fixed in 1.0.157, so the old overflow expectation no longer holds.
 #[test]
-fn m25_the_replaced_parser_overflows_where_the_new_one_refuses() {
+fn m25_the_pillar_parser_refuses_instead_of_overflowing() {
     const STACK: usize = 1024 * 1024;
-    match std::env::var(PARSER_CHILD).as_deref() {
-        Ok(which) => {
-            let body = nested_raw_value_body(16);
-            let which = which.to_string();
-            let outcome = std::thread::Builder::new()
-                .stack_size(STACK)
-                .spawn(move || {
-                    #[allow(clippy::disallowed_methods)] // The parser M-25 replaced.
-                    let result = if which == "serde_json" {
-                        serde_json::from_str::<Value>(&body)
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    } else {
-                        pillar_core::json::parse_value(&body)
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    };
-                    result
-                })
-                .unwrap()
-                .join()
-                .unwrap();
-            println!("CHILD-OUTCOME {outcome:?}");
-        }
-        Err(_) => {
-            let old = run_child(PARSER_TEST, PARSER_CHILD, "serde_json");
-            let new = run_child(PARSER_TEST, PARSER_CHILD, "pillar");
-            let old_stderr = String::from_utf8_lossy(&old.stderr).to_string();
-            let new_stdout = String::from_utf8_lossy(&new.stdout).to_string();
-            assert!(
-                !old.status.success() && old_stderr.contains("overflowed its stack"),
-                "serde_json's Value parse was expected to overflow: {:?} {old_stderr}",
-                old.status
-            );
-            assert!(
-                new.status.success() && new_stdout.contains("reserved JSON object key"),
-                "the new parser must refuse, not overflow: {:?} {new_stdout}",
-                new.status
-            );
-            artifact(
-                "m25-pre-fix-discriminator",
-                json!({"levels": 16, "threadStackBytes": STACK,
-                       "serdeJsonStatus": format!("{:?}", old.status),
-                       "serdeJsonOverflowed": true,
-                       "pillarOutcome": new_stdout.lines().find(|l| l.starts_with("CHILD-OUTCOME"))}),
-            );
-        }
+    if std::env::var(PARSER_CHILD).is_ok() {
+        let body = nested_raw_value_body(16);
+        let outcome = std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || {
+                pillar_core::json::parse_value(&body)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        println!("CHILD-OUTCOME {outcome:?}");
+    } else {
+        let child = run_child(PARSER_TEST, PARSER_CHILD, "pillar");
+        let stdout = String::from_utf8_lossy(&child.stdout).to_string();
+        assert!(
+            child.status.success() && stdout.contains("reserved JSON object key"),
+            "the parser must refuse, not overflow: {:?} {stdout}",
+            child.status
+        );
+        artifact(
+            "m25-parser-small-stack",
+            json!({"levels": 16, "threadStackBytes": STACK,
+                   "pillarOutcome": stdout.lines().find(|l| l.starts_with("CHILD-OUTCOME"))}),
+        );
     }
 }
 
