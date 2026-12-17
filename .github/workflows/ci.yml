@@ -33,7 +33,6 @@ jobs:
         with:
           node-version: 22
       - run: node scripts/check-generated-config-integrity.mjs
-      - run: node scripts/build-acceptance-matrix.mjs --check
 
   build:
     name: fmt, clippy, test

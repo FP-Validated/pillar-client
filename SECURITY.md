@@ -506,7 +506,7 @@ attempt counts against `PILLAR_AUDIT_MAX_ATTEMPTS`, including repeated deliverie
 of the same packet, so with audit enabled keep the signing routes authenticated or
 rate-limited at the edge.
 
-Configuration is listed in `README.md`. PostgreSQL operations have bounded
+Configuration is listed in `docs/configuration.md`. PostgreSQL operations have bounded
 connect/lock/COMMIT deadlines and explicitly use `synchronous_commit=on`.
 Session-queue timeout refuses only that waiter. After acquiring the mutex, an
 operation timeout/unavailable response invalidates only its owned session generation
@@ -559,7 +559,7 @@ identity, process crashes, caller drop, late completion, and runtime-owner drop.
 They run `RuntimeServerApp` validation/build/control/store and the API router on
 a test `axum::serve` listener, not the CLI socket driver, with a synthetic
 Azure SDK seam and local software ECDSA, not real cloud KMS. They are `#[ignore]`
-and opt-in (`AUDIT.md` section 6); CI does not run them. Live peak calibration,
+and opt-in (`docs/development.md`, "Opt-in tests"); CI does not run them. Live peak calibration,
 production database permissions/HA and live cloud-wire retry behavior remain
 unverified.
 
@@ -1025,7 +1025,7 @@ operator-side control is named where one exists.
 ### Capacity measurements
 
 Three limits above are set from a guess until a deployment shows what its traffic needs. These
-series (README, Metrics) are what to read before changing any of them. They are recorded in
+series (`docs/metrics.md`) are what to read before changing any of them. They are recorded in
 process, reset on restart, and carry a configured chain or a closed label, never a request.
 
 - Body time and parser slots (GA-345): `pillar_provider_body_seconds{chain,outcome}`. The

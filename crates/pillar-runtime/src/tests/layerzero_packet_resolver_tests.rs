@@ -1181,7 +1181,7 @@ async fn an_accepted_refresh_moves_where_the_signing_path_dispatches() {
     );
 }
 
-/// `README.md` documents `pillar_provider_request_errors_total{kind="quorum"}`
+/// `docs/metrics.md` documents `pillar_provider_request_errors_total{kind="quorum"}`
 /// as "provider quorum was not reached for that chain, and every quorum path
 /// reports it, EVM and non-EVM alike". That second clause is only true if every
 /// quorum path records it. The Move and TON resolvers each build their
