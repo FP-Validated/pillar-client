@@ -155,7 +155,7 @@ reference, not a workspace to leave litter in.
 
 These two emitters pin the pure Canton helpers in `pillar_layerzero::other_non_evm::canton`:
 the ULN302 verify digest and the signer address Gasolina publishes. For what the service
-supports on Canton today, see the [README](../../README.md) and
+supports on Canton today, see [docs/chain-support.md](../../docs/chain-support.md) and
 [SECURITY.md](../../SECURITY.md#known-caveats). The two emitters reach four Canton source modules that are
 pure functions, and `boundary/excluded-chain-boundary.mjs` lets exactly those load
 (`CANTON_PURE_ALLOWLIST`): `apps/gasolina/src/app/sdks/gasolinaSdk/canton/hashes.ts`,

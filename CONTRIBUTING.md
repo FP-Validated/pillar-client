@@ -29,13 +29,13 @@ cargo deny check
 CI runs the same set with `RUSTFLAGS="-D warnings"`, plus a container build that
 asserts the binary refuses to start without required configuration. Keep
 `Cargo.lock` in the commit that changes a dependency. Tests marked `#[ignore]` are
-opt-in and not part of CI; `AUDIT.md` describes how to run them.
+opt-in and not part of CI; `docs/development.md` describes how to run them.
 
 Tests need no DVN Control Gate: the suites sign through an in-test policy
 (`crate::dvn::tests::TestSigningPolicy`) that issues real permits from a test key, and
 the Gate client's own tests run against a local fake Control. Running the `pillar`
-binary does need a reachable Control that serves a signed registry (README,
-"Mandatory selective signing policy"); never point a local run at a production Control.
+binary does need a reachable Control that serves a signed registry
+(`docs/configuration.md`, "Mandatory selective signing policy"); never point a local run at a production Control.
 
 ## Rules that reviewers will hold you to
 

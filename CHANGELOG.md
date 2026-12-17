@@ -144,6 +144,13 @@ New metric families, so the limits those findings left open can be set from what
 - `canton_block_confirmations` takes an optional expected commitment hash.
 - `ProviderHealthSource` gains `get_observed_provider_health`; `ProviderHealthReport.checked_at_unix_ms` is the time of the observation a reused verdict rests on.
 
+### Documentation
+
+- The Guardian security review of December 2026 (confidence ranking 5/5) is published under `audits/`.
+- The README is now an overview. Configuration, HTTP API, metrics, chain support, deployment and development moved to `docs/`; the opt-in test instructions of the audit guide moved to `docs/development.md`.
+- The audit guide (`AUDIT.md`), the audit responses, the retest and development history, and the acceptance matrix with its generator and CI check (`audit/`, `scripts/build-acceptance-matrix.mjs`) moved to a private maintainers' archive. Entries below that cite them describe the state at that release.
+- The quick start now lists the `PILLAR_DVN_*` Gate variables, without which the process does not start.
+
 ### Not changed, documented in SECURITY.md
 
 L-57, and the parts of L-55 (the committee's preimage) and L-98 (the HTTP/1 decoder's unbounded chunk-size line) that sit in a protocol or a dependency.
@@ -399,10 +406,10 @@ L-57, and the parts of L-55 (the committee's preimage) and L-98 (the HTTP/1 deco
 
 ### Audit
 
-- Round-by-round items, actions and verification results from the full review on 2026-10-09 are in §16 of [AUDIT](AUDIT.md).
+- Round-by-round items, actions and verification results from the full review on 2026-10-09 are in §16 of AUDIT.md (private archive).
 - `vec-c` in `ton_dvn_verify.json` follows the 1016-bit splitting of 1.2.66 `hexToCells`; the value is calculated by this repository's builder.
 - Durable audit quota retains the documented per-attempt approach.
-- The executable code in this release is the same as `b7ecb00`. The release commit changes only the workspace version and the workspace entries in `Cargo.lock` from 2.6.0 to 2.6.1. When upgrading from 2.6.0, first apply the `Upgrade / Breaking` and `Operator action` sections above. Verification records are in §16 of [AUDIT](AUDIT.md).
+- The executable code in this release is the same as `b7ecb00`. The release commit changes only the workspace version and the workspace entries in `Cargo.lock` from 2.6.0 to 2.6.1. When upgrading from 2.6.0, first apply the `Upgrade / Breaking` and `Operator action` sections above. Verification records are in §16 of AUDIT.md (private archive).
 
 ## 2.6.0 - 2026-10-09
 
@@ -438,11 +445,11 @@ L-57, and the parts of L-55 (the committee's preimage) and L-98 (the HTTP/1 deco
 ### Audit
 
 - In the read-only lookup on 2026-10-08, the public key of an immutable Azure key version matched the 64-byte `X||Y` public key in the production Pillar/Solana DVN config, and config slot `454395711` was confirmed. This entry records a public-key observation; deployed program/source correspondence and live Azure KMS and on-chain signature acceptance conditions are separately stated in [SECURITY](SECURITY.md#where-responses-still-differ-from-upstream).
-- TON HTTP validation handled synthetic JSON depths 266 and 512 and rejected 513. Release lifecycle validation confirmed topology, early quorum return and release on cancellation. The scope of the synthetic fixture results and replay of the original 266-depth response is distinguished in §13 of [AUDIT](AUDIT.md).
+- TON HTTP validation handled synthetic JSON depths 266 and 512 and rejected 513. Release lifecycle validation confirmed topology, early quorum return and release on cancellation. The scope of the synthetic fixture results and replay of the original 266-depth response is distinguished in §13 of AUDIT.md (private archive).
 - READ HTTP E2E reads the Prometheus `_count` number for the exact stage/source/destination/status tuple. It calculates duplicate observations of the same series exactly. Test artifact schema 3 records stage observation counts using `sign_stage_observation_count` and tuple-specific `stage_observations`.
 - The reproduction procedure in the Gasolina parity README copies to absolute `$PILLAR` and `$UPSTREAM` paths and runs `cargo test` from `$PILLAR`. The previous procedure failed because it copied a relative Pillar path inside the upstream checkout. The unsupported explanation in the Canton emitter section was changed to match the current README/SECURITY references and fixture evidence scope. AUDIT §13 states that revert code 3 has no message condition.
-- Added tests for items found in the 2026-10-09 client review: quorum acceptance of receipts with different provider `l1Fee` values, rejection of PacketSent data mismatches, acceptance of omitted `removed` and rejection of `null`/non-boolean values, 400 for mapped srcEid and 500 for unmapped srcEid, `signingContext` in the Lambda policy payload, omission of only `hashLookup` for an empty `dvnAddress`, and whether two URIs for one entity count as one vote in READ and Sui. Records are in §15 of [AUDIT](AUDIT.md) and [retest-2.6.0.md](audit/retest-2.6.0.md).
-- The executable code in this release is the same as `b7fc3ab` (`ghcr.io/fp-validated/pillar-dvn-client:ci-b7fc3ab41fec-r37903096415-a1`). The release commit changes only the workspace version and the workspace entries in `Cargo.lock` from 2.5.0 to 2.6.0. It is a minor rather than patch release because it includes `Upgrade / Breaking` changes and HTTP status changes. Verification and deployment records are in §15 of [AUDIT](AUDIT.md).
+- Added tests for items found in the 2026-10-09 client review: quorum acceptance of receipts with different provider `l1Fee` values, rejection of PacketSent data mismatches, acceptance of omitted `removed` and rejection of `null`/non-boolean values, 400 for mapped srcEid and 500 for unmapped srcEid, `signingContext` in the Lambda policy payload, omission of only `hashLookup` for an empty `dvnAddress`, and whether two URIs for one entity count as one vote in READ and Sui. Records are in §15 of AUDIT.md (private archive) and retest-2.6.0.md (private archive).
+- The executable code in this release is the same as `b7fc3ab` (`ghcr.io/fp-validated/pillar-dvn-client:ci-b7fc3ab41fec-r37903096415-a1`). The release commit changes only the workspace version and the workspace entries in `Cargo.lock` from 2.5.0 to 2.6.0. It is a minor rather than patch release because it includes `Upgrade / Breaking` changes and HTTP status changes. Verification and deployment records are in §15 of AUDIT.md (private archive).
 
 ## 2.5.0 - 2026-10-06
 
