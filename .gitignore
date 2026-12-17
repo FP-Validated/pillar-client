@@ -17,8 +17,9 @@ AGENTS.md
 /local-tests/
 /local-scripts/
 
-# Local planning and operation docs
-/docs/
+# Local planning and operation notes. Only the published reference pages, docs/*.md, are tracked.
+/docs/*
+!/docs/*.md
 
 # Local Python/analysis environments
 /.xlsx-venv/
